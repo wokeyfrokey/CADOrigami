@@ -231,8 +231,38 @@ def _curve_is_curved(curve_item_or_obj, depsgraph):
     return max_dev > max(1e-5, clen * 0.01)
 
 
-def _desired_edge_segments(curve_item, owner_patch, settings, depsgraph):
-    """Computes synchronized segment count for a boundary curve."""
+def _clamp_region_segments(value):
+    """Region counts are user-edited ints; keep them inside the field range."""
+    try:
+        return max(1, min(64, int(value)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _desired_edge_segments(curve_item, owner_patch, settings, depsgraph,
+                           edge_id=None):
+    """Computes synchronized segment count for a boundary curve.
+
+    A per-edge region count wins only when `edge_id` is one of the owner's
+    committed region edges. Boundary builds pass their edge ids too, but the
+    gate fails (the region list is empty), so they always follow policy --
+    that is what keeps a region and a boundary build from disagreeing.
+    """
+    if edge_id is not None:
+        try:
+            region_ids = [int(e) for e in json.loads(
+                getattr(owner_patch, 'region_edge_ids', '') or "[]")]
+        except Exception:
+            region_ids = []
+        try:
+            eid = int(edge_id)
+        except (TypeError, ValueError):
+            eid = -1
+        if eid >= 0 and eid in region_ids:
+            for seg in getattr(owner_patch, 'region_edge_segments', []) or []:
+                if int(getattr(seg, 'edge_id', -1)) == eid:
+                    return _clamp_region_segments(seg.segments)
+
     c_obj = getattr(curve_item,'curve_object',None)
     has_ref = False
     try:
@@ -259,6 +289,41 @@ def _desired_edge_segments(curve_item, owner_patch, settings, depsgraph):
         return max(4, min(settings.curve_segments, max(n_default, settings.quad_density)))
 
     return max(1, int(settings.quad_density))
+
+
+def seed_region_edge_segments(props, owner_patch):
+    """Re-seeds a committed region's per-edge counts from the current policy.
+
+    Second call site of `_desired_edge_segments` (the dispatch is the first):
+    the commit needs the same policy answer the build would use, so the
+    spinners open at the count that would actually be built instead of a
+    hardcoded 4. Existing rows are replaced wholesale, so a re-commit cannot
+    inherit stale counts.
+    """
+    try:
+        region_ids = [int(e) for e in json.loads(
+            getattr(owner_patch, 'region_edge_ids', '') or "[]")]
+    except Exception:
+        region_ids = []
+    owner_patch.region_edge_segments.clear()
+    try:
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+    except Exception:
+        depsgraph = None
+    curve_by_eid = _build_curve_lookup(props)
+    for eid in region_ids:
+        c_item = curve_by_eid.get(eid)
+        if c_item is not None and depsgraph is not None:
+            try:
+                count = _desired_edge_segments(
+                    c_item, owner_patch, props, depsgraph, edge_id=None)
+            except Exception:
+                count = int(getattr(props, 'quad_density', 4) or 4)
+        else:
+            count = int(getattr(props, 'quad_density', 4) or 4)
+        seg = owner_patch.region_edge_segments.add()
+        seg.edge_id = eid
+        seg.segments = _clamp_region_segments(count)
 
 
 def _chain_edge_polylines(edge_polys, tol=1e-4):
@@ -1657,7 +1722,8 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
                 c_item = curve_by_eid.get(eid)
                 if c_item is None:
                     continue
-                seg_count = _desired_edge_segments(c_item, p_item, settings, depsgraph)
+                seg_count = _desired_edge_segments(
+                    c_item, p_item, settings, depsgraph, edge_id=eid)
                 pts = _sample_curve_item_points(c_item, seg_count, depsgraph)
                 if pts:
                     sampled_curve_cache[eid] = (pts, _curve_is_curved(c_item, depsgraph))

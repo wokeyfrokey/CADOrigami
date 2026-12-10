@@ -193,13 +193,29 @@ class CADORIGAMI_PT_region_builder(bpy.types.Panel):
                             text="Interior: face boundary retained, not built",
                             icon='INFO',
                         )
-                if props.region_seam_used:
+                if owner is not None and owner.region_seam_used:
                     box.label(
                         text="Seam-class boundary: projected layout",
                         icon='INFO',
                     )
             if props.region_reason:
                 _wrapped_label(box, props.region_reason)
+
+            # M3-feature: per-edge counts. Sorted by edge id so the list does
+            # not reshuffle when the same loop is re-committed.
+            if status == 'READY' and owner is not None:
+                seg_rows = sorted(
+                    (s for s in owner.region_edge_segments
+                     if int(s.edge_id) >= 0),
+                    key=lambda s: int(s.edge_id),
+                )
+                if seg_rows:
+                    seg_box = layout.box()
+                    seg_box.label(text="Per-edge segments:", icon='MOD_EDGESPLIT')
+                    for seg in seg_rows:
+                        seg_row = seg_box.row(align=True)
+                        seg_row.label(text=f"edge {int(seg.edge_id)}")
+                        seg_row.prop(seg, "segments", text="")
 
         row = layout.row(align=True)
         row.scale_y = 1.2

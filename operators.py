@@ -105,7 +105,6 @@ def _clear_region_state(props):
     props.region_owner_patch_id = -1
     props.region_gap_mm = 0.0
     props.region_expected_route = ""
-    props.region_seam_used = False
 
 
 def _region_edges_and_scale(props):
@@ -187,7 +186,6 @@ def _write_region_state(props, build):
     props.region_owner_patch_id = int(build.owner_patch_id)
     props.region_gap_mm = float(build.gap_mm)
     props.region_expected_route = str(build.expected_route)
-    props.region_seam_used = bool(build.seam_used)
 
 
 def apply_region_click(props, chain, committed, remove=False):
@@ -227,6 +225,10 @@ def _commit_region_to_face(props, build):
             continue
         if int(item.patch_id) == owner:
             item.region_edge_ids = loop
+            # Seed the spinners from the policy the build would use, so they
+            # open at the real count. A re-commit replaces them wholesale.
+            remesher.seed_region_edge_segments(props, item)
+            item.region_seam_used = bool(build.seam_used)
             item.selected = True
             props.active_patch_index = i
         else:
@@ -271,6 +273,7 @@ def clear_region_override(props):
         return False
     target.region_edge_ids = "[]"
     target.region_edge_segments.clear()
+    target.region_seam_used = False
     _clear_region_state(props)
     return True
 

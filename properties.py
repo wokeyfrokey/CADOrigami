@@ -186,6 +186,9 @@ class CADOrigamiPatchItem(bpy.types.PropertyGroup):
     # `region_edge_ids` is non-empty and contains the edge; a boundary build
     # ignores the collection entirely, so the two cannot disagree.
     region_edge_segments: CollectionProperty(type=CADOrigamiRegionEdgeSegment)
+    # Per-face, not scene: two faces can hold committed regions at once, and
+    # the panel must report the owner's seam state, not the last commit's.
+    region_seam_used: BoolProperty(name="Region Uses Seam Boundary", default=False)
 
     center: FloatVectorProperty(name="Center", size=3, subtype='TRANSLATION', default=(0.0, 0.0, 0.0))
     normal: FloatVectorProperty(name="Normal", size=3, subtype='DIRECTION', default=(0.0, 0.0, 1.0))
@@ -505,9 +508,6 @@ class CADOrigamiSettings(bpy.types.PropertyGroup):
     region_owner_patch_id: IntProperty(name="Region Owner Face", default=-1, min=-1)
     region_gap_mm: FloatProperty(name="Region Gap (mm)", default=0.0, min=0.0)
     region_expected_route: StringProperty(name="Region Route", default="")
-    # Mirrors RegionBuild.seam_used for the committed build, so the panel can
-    # name it without rebuilding against the CAD cache on every redraw.
-    region_seam_used: BoolProperty(name="Region Uses Seam Boundary", default=False)
     gizmo_offset: FloatVectorProperty(
         name="Gizmo Origin",
         size=3,
