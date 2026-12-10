@@ -188,6 +188,24 @@ def _write_region_state(props, build):
     props.region_expected_route = str(build.expected_route)
 
 
+def apply_region_click(props, chain, committed, remove=False):
+    """Commits one hovered chain into the region selection.
+
+    Union (or subtract) -> re-validate -> write the region state -> commit a
+    READY loop to its owner face. Returns `(committed_ids, build)`. Separate
+    from the operator so the click semantics are exercisable without a
+    viewport; the viewport only chooses which chain was clicked.
+    """
+    committed = toggle_region_chain(committed, chain, remove=remove)
+    build = assemble_committed_region(props, committed)
+    if build.status in ('', 'EMPTY'):
+        _clear_region_state(props)
+    else:
+        _write_region_state(props, build)
+    _commit_region_to_face(props, build)
+    return committed, build
+
+
 def _commit_region_to_face(props, build):
     """Writes a READY region's loop onto its owner face row.
 
@@ -212,6 +230,15 @@ def _commit_region_to_face(props, build):
     props.selected_entity_type = 'FACE'
     props.selected_cad_face_id = owner
     props.selected_edge_id = -1
+    # Move the gizmo off the last edge pick (`CURVE_EASE`) onto the face the
+    # region belongs to, matching what a direct face click would show.
+    from . import cad_reference
+    rec = cad_reference.get_cache().get_face(owner)
+    if rec is not None:
+        props.gizmo_offset = tuple(rec.center)
+        props.gizmo_normal = tuple(rec.normal)
+        props.gizmo_tangent = tuple(rec.tangent)
+        props.gizmo_mode = 'FACE_RETOPO'
     return True
 
 
@@ -345,17 +372,11 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
         # Keep today's edge pick (curve panel/gizmo) before the region commit;
         # a READY region then promotes the owner face to active/selected.
         self._apply_hit(context, ("EDGE", edge_hit))
-        self._committed_ids = toggle_region_chain(
-            getattr(self, '_committed_ids', []), chain, remove=remove)
-        build = assemble_committed_region(props, self._committed_ids)
-        if build.status in ('', 'EMPTY'):
-            _clear_region_state(props)
-        else:
-            _write_region_state(props, build)
-        committed = _commit_region_to_face(props, build)
+        self._committed_ids, build = apply_region_click(
+            props, chain, getattr(self, '_committed_ids', []), remove=remove)
         _, hover_build = self._hover_chain(context, eid, remove=remove)
         self._preview_committed(context, hover_build)
-        if committed:
+        if build.status == 'READY':
             self.report({'INFO'}, "Region READY on face %d: %d edges committed."
                         % (int(build.owner_patch_id), len(build.edge_ids)))
         else:

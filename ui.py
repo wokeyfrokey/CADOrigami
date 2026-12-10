@@ -184,7 +184,7 @@ class CADORIGAMI_PT_patches(bpy.types.Panel):
         if props.region_status:
             box = layout.box()
             box.label(text=f"Region: {props.region_status}", icon=_region_icon(props.region_status))
-            if props.region_expected_route:
+            if props.region_expected_route in ('PLANAR', 'COONS'):
                 box.label(text=f"Route: {props.region_expected_route}", icon='MOD_BEVEL')
             if props.region_reason:
                 box.label(text=props.region_reason, icon='INFO')

@@ -124,7 +124,8 @@ def set_region_preview(build, props, hover=None):
     head = "CADOrigami Region | %s | %d edge(s) | face %s" % (
         shown.status, len(shown.edge_ids),
         shown.owner_patch_id if shown.owner_patch_id >= 0 else '-')
-    if route:
+    # Only name a route that exists: NONE means "not closed yet", not "never".
+    if route in ('PLANAR', 'COONS'):
         head += " | route %s" % route
     hud = [
         head,
