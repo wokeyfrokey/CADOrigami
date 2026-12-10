@@ -407,7 +407,12 @@ CHAIN_TANGENT_COS = G1_COS_TOL
 TANGENT_ROLES = ('GUIDE_CURVE', 'FILLET_TANGENT_CURVE')
 
 REGION_STATUSES = ('EMPTY', 'OPEN', 'JUNCTION', 'SELF_INTERSECT', 'LOOP',
-                   'MULTI_FACE', 'DEGENERATE', 'READY')
+                   'MULTI_FACE', 'DEGENERATE', 'UNSUPPORTED', 'READY')
+
+# Routes that can build an arbitrary closed selection on their patch type.
+# Anything else is a region the dispatch would ignore (whole-face UV fill), so
+# READY requires the region's `expected_route` to be one of these.
+REGION_ROUTES = ('PLANAR', 'COONS')
 
 
 @dataclass
@@ -416,10 +421,18 @@ class RegionBuild:
 
     `status` is one of REGION_STATUSES. READY is the only buildable state;
     every other value is a user-facing diagnosis the overlay renders.
+
+    `patch_type`/`expected_route` are the route contract: READY means the
+    dispatch gates in `remesh_patches` will actually build *these* edges.
+    `expected_route == 'NONE'` means the builder would fall back to a
+    whole-face UV fill and ignore the selection, so the region is
+    UNSUPPORTED instead of READY.
     """
     status: str = 'EMPTY'
     reason: str = ''
     edge_ids: list = field(default_factory=list)
+    patch_type: str = ''
+    expected_route: str = 'NONE'
     polylines: list = field(default_factory=list)   # list[list[Vector]] per edge
     corners: list = field(default_factory=list)     # list[Vector], one per edge junction
     corners_2d: list = field(default_factory=list)  # projected in the region frame
@@ -681,12 +694,34 @@ def _nearest_3d_for_2d(hit_2d, pts_2d, pts_3d):
     return pts_3d[best] if best is not None else Vector((0.0, 0.0, 0.0))
 
 
+def region_expected_route(patch_type, edge_count):
+    """Route the dispatch will take for a closed loop on this face, or NONE.
+
+    Mirrors the dispatch gates in `remesh_patches`: planar faces accept any
+    closed loop, while fillet/chamfer/curved faces only have the 4-edge Coons
+    route. NONE means the builder would ignore the selection and fill the
+    whole face, so it can never be READY.
+    """
+    ptype = str(patch_type or '')
+    if ptype == 'PLANAR_FACE':
+        return 'PLANAR'
+    if ptype in ('FILLET', 'CHAMFER', 'CURVED_FACE') and int(edge_count) == 4:
+        return 'COONS'
+    return 'NONE'
+
+
 def assemble_region(edge_ids, edges, endpoint_tol=1e-5, unit_scale=1.0,
-                    min_area_mm2=1e-3):
+                    min_area_mm2=1e-3, patch_types=None):
     """Validates selected edges as one closed region and diagnoses failures.
 
     `unit_scale` converts polyline units to mm (0.001 for a mm->m scene) so gap
     and area floors are reported in millimetres regardless of the scene scale.
+
+    `patch_types` maps CAD face id -> patch type for the faces in `edges`. With
+    it, the result carries `patch_type`/`expected_route` and a closed loop that
+    no route can build comes back UNSUPPORTED rather than READY. Without it the
+    route is unknown and READY is never returned: a region is only buildable
+    when the caller can name the face it belongs to.
     """
     ids = []
     for raw in edge_ids:
@@ -795,11 +830,30 @@ def assemble_region(edge_ids, edges, endpoint_tol=1e-5, unit_scale=1.0,
                         % (area_mm2, min_area_mm2))
         return build
 
-    build.status = 'READY'
-    build.reason = 'closed region on face %d (%d edges)' % (
-        build.owner_patch_id, len(ids))
-    return build
+    ptype = None
+    if patch_types is not None:
+        ptype = patch_types.get(build.owner_patch_id)
+    if ptype is not None:
+        build.patch_type = str(ptype)
+        build.expected_route = region_expected_route(ptype, len(ids))
 
+    if build.expected_route not in REGION_ROUTES:
+        build.status = 'UNSUPPORTED'
+        if ptype is None:
+            build.reason = ('closed loop on face %d, but its patch type was not '
+                            'supplied so no route can be promised'
+                            % build.owner_patch_id)
+        else:
+            build.reason = ('closed loop on face %d, but no route builds %d '
+                            'edge(s) on a %s face: READY would be ignored and '
+                            'the whole face filled'
+                            % (build.owner_patch_id, len(ids), ptype))
+        return build
+
+    build.status = 'READY'
+    build.reason = 'closed region on face %d (%d edges, route %s)' % (
+        build.owner_patch_id, len(ids), build.expected_route)
+    return build
 
 def _project_pt_to_patch(patch_id, co_world, target_cache, strength, scale_factor):
     if strength <= 1e-4:
@@ -983,6 +1037,65 @@ def _coons_point(u, v, c_u0, c_u1, c_0v, c_1v):
     return lu + lv - bilin
 
 
+# Fold guard for the 4-edge Coons route. A chain whose segments are mis-ordered
+# or reversed still has closed endpoints, so the route happily builds it; the
+# fold shows up as cells wound against the CAD normal. Measured on the
+# parameterized grid *before* the surface projection: every interior Coons
+# point is projected onto the face afterwards, which turns a folded frame into
+# overlapping sheets that still face outward (measured 0/144 opposed on the
+# built mesh for a chain with 38% folded cells), so a post-build normal test
+# cannot see it. -0.1 is validation.py's existing "opposed normal" threshold;
+# 5% tolerates a sliver without letting a whole folded strip through.
+COONS_FOLD_DOT = -0.1
+COONS_FOLD_MAX_FRACTION = 0.05
+
+
+class CoonsFoldError(RuntimeError):
+    """A 4-edge Coons chain folded: its (u,v) frame is wound against the face."""
+
+
+def _coons_reference_normal(patch_item, target_cache):
+    """CAD surface normal the Coons frame is measured against (None if unknown)."""
+    center = Vector(tuple(getattr(patch_item, 'center', (0.0, 0.0, 0.0))))
+    try:
+        res = target_cache.project_point(center, patch_id=int(patch_item.patch_id))
+    except Exception:  # noqa: BLE001 - a missing target must not fail the route
+        res = None
+    if res is not None:
+        return res[1]
+    n = Vector(tuple(getattr(patch_item, 'normal', (0.0, 0.0, 0.0))))
+    return n if n.length > 1e-9 else None
+
+
+def _coons_fold_fraction(grid_co, normal_ref):
+    """Fraction of Coons cells wound against `normal_ref`, and the cell count.
+
+    Degenerate cells (zero area in the parameterization) are excluded: they
+    carry no orientation and their sign is float noise. The fraction is
+    grid-density relative: one mis-ordered strip is 1/nv of the cells, so 5%
+    catches a folded half/row on the densities used here (12x12), not a single
+    row at a very high density. It is a gross-fold backstop, not a topological
+    validator -- the endpoint walk in `_chain_edge_polylines` already rejects a
+    chain whose segments do not connect.
+    """
+    if normal_ref is None or len(grid_co) < 2 or len(grid_co[0]) < 2:
+        return 0.0, 0
+    total = 0
+    folded = 0
+    for iu in range(len(grid_co) - 1):
+        for iv in range(len(grid_co[0]) - 1):
+            v00 = grid_co[iu][iv]
+            du = grid_co[iu + 1][iv] - v00
+            dv = grid_co[iu][iv + 1] - v00
+            n = du.cross(dv)
+            if n.length < 1e-12:
+                continue
+            total += 1
+            if n.normalized().dot(normal_ref) < COONS_FOLD_DOT:
+                folded += 1
+    return ((folded / total) if total else 0.0), total
+
+
 def _remesh_4edge_coons_patch(bm, patch_item, chain, target_cache, settings, patch_layer, ptype_layer, mat_idx):
     """Builds a structured quad grid across a 4-edge curved/fillet/chamfer patch."""
     if len(chain) != 4:
@@ -1015,7 +1128,7 @@ def _remesh_4edge_coons_patch(bm, patch_item, chain, target_cache, settings, pat
     c_0v = resample(c_0v, nv)
     c_1v = resample(c_1v, nv)
 
-    grid = []
+    grid_co = []
     for iu in range(nu + 1):
         u = iu / nu
         row = []
@@ -1031,6 +1144,25 @@ def _remesh_4edge_coons_patch(bm, patch_item, chain, target_cache, settings, pat
                 co = c_1v[iv]
             else:
                 co = _coons_point(u, v, c_u0, c_u1, c_0v, c_1v)
+            row.append(co)
+        grid_co.append(row)
+
+    # Refuse a folded frame before any geometry is appended, so a folded chain
+    # leaves the mesh untouched even if the caller does not roll back.
+    n_ref = _coons_reference_normal(patch_item, target_cache)
+    fold_frac, cell_count = _coons_fold_fraction(grid_co, n_ref)
+    if fold_frac > COONS_FOLD_MAX_FRACTION:
+        raise CoonsFoldError(
+            "%d of %d Coons cells (%.1f%%) are wound against the CAD normal; "
+            "the 4-edge chain is folded or mis-ordered"
+            % (round(fold_frac * cell_count), cell_count, fold_frac * 100.0))
+
+    grid = []
+    for iu in range(nu + 1):
+        row = []
+        for iv in range(nv + 1):
+            co = grid_co[iu][iv]
+            if 0 < iu < nu and 0 < iv < nv:
                 co = _project_pt_to_patch(
                     patch_item.patch_id,
                     co,
