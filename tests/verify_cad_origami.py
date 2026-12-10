@@ -1540,6 +1540,75 @@ def run_all():
     assert sorted(restored) == sorted(rim_eids), restored
     print("[PASS] 8i. M2c Esc restores the region override from the modal snapshot")
 
+    # 8j. M3-UI clear: the override and its per-edge counts are one unit. The
+    # operator covers the UX hole found in the M2c demo -- once a region is
+    # committed there is no way to get the face back short of re-importing.
+    assert hasattr(top_row, 'region_edge_segments'), \
+        "patch item has no region_edge_segments collection"
+    top_row.region_edge_ids = json.dumps(rim_eids)
+    top_row.region_edge_segments.clear()
+    for eid in rim_eids:
+        seg = top_row.region_edge_segments.add()
+        seg.edge_id = int(eid)
+        seg.segments = 6
+    assert len(top_row.region_edge_segments) == 4, len(top_row.region_edge_segments)
+    props.region_owner_patch_id = top_pid
+    props.region_status = 'READY'
+    props.region_reason = 'ready'
+    props.selection_edge_ids = json.dumps(rim_eids)
+    assert _ops.clear_region_override(props) is True
+    assert top_row.region_edge_ids == "[]", top_row.region_edge_ids
+    assert len(top_row.region_edge_segments) == 0, len(top_row.region_edge_segments)
+    assert props.selection_edge_ids == "[]", props.selection_edge_ids
+    assert props.region_status == "", props.region_status
+    assert props.region_owner_patch_id == -1, props.region_owner_patch_id
+    # No owner and no committed override left: nothing to clear.
+    assert _ops.clear_region_override(props) is False
+    # The panel button binds to the operator id, so registration is part of
+    # the contract (helpers alone would pass while the button stayed dead).
+    assert 'clear_region_override' in dir(bpy.ops.cad_origami), \
+        "clear_region_override operator not registered"
+    print("[PASS] 8j. M3-UI clear: region_edge_ids + region_edge_segments "
+          "cleared atomically, scene selection reset, second clear CANCELLED")
+
+    # 8k. M3-UI panels: the workflow order is import -> region builder ->
+    # remesh -> patches (reference) -> retopo tools -> validate, with the
+    # reference list and the density policy collapsed by default.
+    from cad_origami import ui as _ui
+    assert hasattr(_ui, 'CADORIGAMI_PT_region_builder'), \
+        "ui has no region builder panel"
+    assert _ui.CADORIGAMI_PT_region_builder.bl_order == 2, \
+        _ui.CADORIGAMI_PT_region_builder.bl_order
+    panel_order = (
+        _ui.CADORIGAMI_PT_main,
+        _ui.CADORIGAMI_PT_region_builder,
+        _ui.CADORIGAMI_PT_remesh,
+        _ui.CADORIGAMI_PT_patches,
+        _ui.CADORIGAMI_PT_retopo_tools,
+        _ui.CADORIGAMI_PT_validation,
+    )
+    assert [c.bl_order for c in panel_order] == [1, 2, 3, 4, 5, 6], \
+        [c.bl_order for c in panel_order]
+    assert _ui.CADORIGAMI_PT_patches.default_closed is True
+    assert _ui.CADORIGAMI_PT_remesh_density.default_closed is True
+    assert _ui.CADORIGAMI_PT_remesh_density.bl_parent_id == "CADORIGAMI_PT_remesh", \
+        _ui.CADORIGAMI_PT_remesh_density.bl_parent_id
+    print("[PASS] 8k. M3-UI panels: import(1) -> region(2) -> remesh(3) -> "
+          "patches(4, collapsed) -> tools(5) -> validate(6); density sub-panel "
+          "collapsed")
+
+    # 8l. M3-UI HUD: the viewport is a label, not a paragraph. The panel owns
+    # the reason/interior/seam text, and only after a commit.
+    from cad_origami import overlay as _ov2
+    ready_build = _ops.assemble_committed_region(props, rim_eids)
+    assert ready_build.status == 'READY', ready_build.status
+    _ov2.set_region_preview(ready_build, props)
+    hud = list(_ov2._TOOL_PREVIEW['hud_lines'])
+    assert len(hud) == 1, hud
+    assert hud[0] == 'READY | 4 edges | PLANAR', hud
+    _ov2.clear_tool_preview()
+    print("[PASS] 8l. M3-UI HUD: exactly one line 'READY | 4 edges | PLANAR'")
+
     # 9. Clean unregister.
     pkg.unregister()
     assert not hasattr(bpy.context.scene, "cad_origami"), "scene.cad_origami lingered after unregister"
