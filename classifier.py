@@ -100,7 +100,12 @@ def _face_normal_at_edge_mid(edge, face):
     return None
 
 
-def _count_tangent_edges(face, edge_face_buckets, cos_tol=0.985):
+# Single source for the G1 (tangent-continuous) cosine threshold used by face
+# classification and by chain selection in `remesher.py`. 0.985 is ~= 10 deg.
+G1_COS_TOL = 0.985
+
+
+def _count_tangent_edges(face, edge_face_buckets, cos_tol=G1_COS_TOL):
     """Counts how many boundary edges of `face` meet an adjacent face smoothly (G1)."""
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopAbs import TopAbs_EDGE
@@ -185,7 +190,7 @@ def _estimate_planar_chamfer(face, edge_face_buckets, chamfer_max_width=10.0):
         return False
 
 
-def classify_edge_role(edge, adj_faces, patch_type_by_face_idx, face_index_lookup, cos_tol=0.985):
+def classify_edge_role(edge, adj_faces, patch_type_by_face_idx, face_index_lookup, cos_tol=G1_COS_TOL):
     """
     Classifies a `TopoDS_Edge` into:
       'BOUNDARY_CURVE', 'FILLET_TANGENT_CURVE', 'FEATURE_CURVE', or 'GUIDE_CURVE'.

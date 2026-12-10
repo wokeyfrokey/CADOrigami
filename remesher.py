@@ -16,6 +16,8 @@ and boundary curves:
 import json
 import math
 import os
+from dataclasses import dataclass, field
+
 import bpy
 import bmesh
 from mathutils import Vector
@@ -23,6 +25,7 @@ from mathutils import Vector
 from . import rf_core
 from . import topology
 from . import cad_step
+from .classifier import G1_COS_TOL
 from . import diagnostics
 
 
@@ -383,6 +386,419 @@ def _make_patch_frame(normal_vec, tangent_vec):
     t.normalize()
     b = n.cross(t).normalized()
     return t, b, n
+
+
+# ---------------------------------------------------------------------------
+# M2a: selection-driven region assembly (no build path)
+#
+# A "region" is a subset of CAD edges assembled from a picked edge: chain
+# growth follows the classifier's G1 (tangent-continuous) seams and stops at
+# corners; region assembly then validates the selected edges as one closed,
+# non-self-intersecting loop on a single CAD face. Nothing here creates
+# geometry -- M2b consumes a READY `RegionBuild`.
+# ---------------------------------------------------------------------------
+
+# Endpoint weld tolerance for chain/region adjacency (mm). Well below
+# SEAM_SNAP_TOL_MM: shared CAD vertices are exact curve ends, not sampled
+# approximations, so this only absorbs float noise, not design gaps.
+CHAIN_ENDPOINT_TOL_MM = 0.05
+# Reuse the classifier's G1 threshold so "smooth junction" means one thing.
+CHAIN_TANGENT_COS = G1_COS_TOL
+TANGENT_ROLES = ('GUIDE_CURVE', 'FILLET_TANGENT_CURVE')
+
+REGION_STATUSES = ('EMPTY', 'OPEN', 'JUNCTION', 'SELF_INTERSECT', 'LOOP',
+                   'MULTI_FACE', 'DEGENERATE', 'READY')
+
+
+@dataclass
+class RegionBuild:
+    """Result of assembling selected CAD edges into a candidate region.
+
+    `status` is one of REGION_STATUSES. READY is the only buildable state;
+    every other value is a user-facing diagnosis the overlay renders.
+    """
+    status: str = 'EMPTY'
+    reason: str = ''
+    edge_ids: list = field(default_factory=list)
+    polylines: list = field(default_factory=list)   # list[list[Vector]] per edge
+    corners: list = field(default_factory=list)     # list[Vector], one per edge junction
+    corners_2d: list = field(default_factory=list)  # projected in the region frame
+    points_3d: list = field(default_factory=list)   # ordered boundary, closed (last == first)
+    points_2d: list = field(default_factory=list)
+    owner_patch_id: int = -1
+    seam_used: bool = False
+    gap_mm: float = 0.0
+    markers: list = field(default_factory=list)     # list[Vector] for junctions/crossings
+    open_ends: list = field(default_factory=list)   # list[Vector] for OPEN selections
+
+
+def _region_quad_key(p, tol):
+    tol = max(float(tol), 1e-12)
+    return (int(round(p[0] / tol)), int(round(p[1] / tol)), int(round(p[2] / tol)))
+
+
+def edge_endpoints(edge):
+    pts = edge.get('points') or []
+    if len(pts) < 2:
+        return None
+    return Vector(pts[0]), Vector(pts[-1])
+
+
+def edge_is_closed(edge, tol=1e-4):
+    ends = edge_endpoints(edge)
+    if ends is None:
+        return False
+    return (ends[0] - ends[1]).length <= tol
+
+
+def edge_is_seam(edge, tol=1e-4):
+    """A seam-class edge: one adjacent face and a closed curve (registry rule)."""
+    pids = edge.get('patch_ids') or []
+    return len(pids) == 1 and edge_is_closed(edge, tol)
+
+
+def region_edges_from_cache(cache):
+    """Adapts `cad_reference` edge displays into the plain dicts used here.
+
+    Kept separate from the assembly functions so the tests can drive them with
+    synthetic polylines and no scene state.
+    """
+    edges = {}
+    for eid, ed in (getattr(cache, 'edges', {}) or {}).items():
+        pts = list(getattr(ed, 'points', []) or [])
+        if len(pts) < 2:
+            continue
+        edges[int(eid)] = {
+            'points': [Vector(p) for p in pts],
+            'role': str(getattr(ed, 'role', '') or ''),
+            'patch_ids': [int(p) for p in (getattr(ed, 'patch_ids', []) or [])],
+        }
+    return edges
+
+
+def _region_adjacency(edge_ids, edges, tol):
+    adj = {}
+    for eid in edge_ids:
+        pts = edges[eid].get('points') or []
+        if len(pts) < 2:
+            continue
+        for end in (0, -1):
+            key = _region_quad_key(Vector(pts[end]), tol)
+            adj.setdefault(key, []).append((eid, end))
+    return adj
+
+
+def _region_dir_into(edge, end):
+    """Direction of travel when arriving at `end` along this edge."""
+    pts = edge['points']
+    v = (Vector(pts[0]) - Vector(pts[1])) if end == 0 else \
+        (Vector(pts[-1]) - Vector(pts[-2]))
+    return v.normalized() if v.length > 1e-12 else Vector((0.0, 0.0, 0.0))
+
+
+def _region_edges_continue(eid_a, end_a, eid_b, end_b, edges, tangent_cos):
+    """True when two edges join smoothly at a shared endpoint.
+
+    The classifier already declares G1 seams as GUIDE_CURVE /
+    FILLET_TANGENT_CURVE; when both joiners carry those roles the geometric
+    test is skipped (import-time classification is authoritative). Otherwise a
+    smooth pass-through has opposite in-edge directions, so the dot is <= -cos.
+    """
+    role_a = edges[eid_a].get('role', '')
+    role_b = edges[eid_b].get('role', '')
+    if role_a in TANGENT_ROLES and role_b in TANGENT_ROLES:
+        return True
+    a = _region_dir_into(edges[eid_a], end_a)
+    b = _region_dir_into(edges[eid_b], end_b)
+    if a.length < 0.5 or b.length < 0.5:
+        return False
+    return a.dot(b) <= -abs(float(tangent_cos))
+
+
+def select_chain_from_edge(seed_eid, edges, tangent_cos=CHAIN_TANGENT_COS,
+                           endpoint_tol=1e-5):
+    """Grows the tangent-continuous chain through `seed_eid`, both directions.
+
+    Corners break growth (G1 is the join test); branch vertices stop it. A
+    closed seed returns just itself: there is no free end to grow from.
+    """
+    try:
+        seed_eid = int(seed_eid)
+    except (TypeError, ValueError):
+        return []
+    if seed_eid not in edges:
+        return []
+    adj = _region_adjacency(list(edges.keys()), edges, endpoint_tol)
+    used = {seed_eid}
+
+    def _next(vertex_key, from_eid, from_end):
+        cands = [(e, en) for (e, en) in adj.get(vertex_key, []) if e not in used]
+        if len(cands) != 1:
+            return None
+        cand_eid, cand_end = cands[0]
+        if _region_edges_continue(from_eid, from_end, cand_eid, cand_end,
+                                  edges, tangent_cos):
+            # Return the candidate and its FREE end (the join end is consumed).
+            return cand_eid, (-1 if cand_end == 0 else 0)
+        return None
+
+    head_eid, head_end = seed_eid, 0
+    tail_eid, tail_end = seed_eid, -1
+    order_head = [seed_eid]
+    order_tail = []
+    for _ in range(len(edges)):
+        key = _region_quad_key(edges[head_eid]['points'][head_end], endpoint_tol)
+        step = _next(key, head_eid, head_end)
+        if step is None:
+            break
+        head_eid, head_end = step
+        used.add(head_eid)
+        order_head.insert(0, head_eid)
+    for _ in range(len(edges)):
+        key = _region_quad_key(edges[tail_eid]['points'][tail_end], endpoint_tol)
+        step = _next(key, tail_eid, tail_end)
+        if step is None:
+            break
+        tail_eid, tail_end = step
+        used.add(tail_eid)
+        order_tail.append(tail_eid)
+    return order_head + order_tail
+
+
+def _newell_normal(points):
+    n = Vector((0.0, 0.0, 0.0))
+    count = len(points)
+    for i in range(count):
+        a = points[i]
+        b = points[(i + 1) % count]
+        n.x += (a.y - b.y) * (a.z + b.z)
+        n.y += (a.z - b.z) * (a.x + b.x)
+        n.z += (a.x - b.x) * (a.y + b.y)
+    return n
+
+
+def _plane_basis(normal):
+    n = normal.normalized()
+    ref = Vector((1.0, 0.0, 0.0)) if abs(n.x) < 0.9 else Vector((0.0, 1.0, 0.0))
+    u = (ref - n * ref.dot(n)).normalized()
+    v = n.cross(u).normalized()
+    return u, v
+
+
+def _fallback_normal(points):
+    """First non-degenerate triangle normal; Newell cancels on a bow-tie."""
+    if len(points) < 3:
+        return Vector((0.0, 0.0, 0.0))
+    base = points[0]
+    for i in range(1, len(points) - 1):
+        a = points[i] - base
+        for j in range(i + 1, len(points)):
+            n = a.cross(points[j] - base)
+            if n.length > 1e-9:
+                return n
+    return Vector((0.0, 0.0, 0.0))
+
+
+def _orient_2d(a, b, c):
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _segments_cross_2d(p, q, r, s, eps=1e-9):
+    """Proper crossing only: collinear touching/overlap is not a crossing."""
+    o1 = _orient_2d(p, q, r)
+    o2 = _orient_2d(p, q, s)
+    o3 = _orient_2d(r, s, p)
+    o4 = _orient_2d(r, s, q)
+    return (((o1 > eps and o2 < -eps) or (o1 < -eps and o2 > eps)) and
+            ((o3 > eps and o4 < -eps) or (o3 < -eps and o4 > eps)))
+
+
+def _segment_intersection_2d(p, q, r, s):
+    denom = (q[0] - p[0]) * (s[1] - r[1]) - (q[1] - p[1]) * (s[0] - r[0])
+    if abs(denom) < 1e-12:
+        return ((p[0] + q[0]) * 0.5, (p[1] + q[1]) * 0.5)
+    t = ((r[0] - p[0]) * (s[1] - r[1]) - (r[1] - p[1]) * (s[0] - r[0])) / denom
+    return (p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1]))
+
+
+def _first_self_intersection_2d(points):
+    """Returns the first crossing point of a closed boundary, or None."""
+    pts = list(points)
+    if len(pts) >= 2 and abs(pts[0][0] - pts[-1][0]) < 1e-12 and \
+            abs(pts[0][1] - pts[-1][1]) < 1e-12:
+        pts = pts[:-1]
+    n = len(pts)
+    if n < 4:
+        return None
+    for i in range(n):
+        a = pts[i]
+        b = pts[(i + 1) % n]
+        for j in range(i + 1, n):
+            if j == i + 1 or (i == 0 and j == n - 1):
+                continue
+            c = pts[j]
+            d = pts[(j + 1) % n]
+            if _segments_cross_2d(a, b, c, d):
+                return _segment_intersection_2d(a, b, c, d)
+    return None
+
+
+def _walk_region_loop(edge_ids, edges, adj, tol):
+    """Orders a closed selection into one boundary loop."""
+    start_key = min(adj.keys())
+    start_eid, start_end = adj[start_key][0]
+    used = set()
+    eid, end = start_eid, start_end
+    ordered = []
+    corners = []
+    while eid is not None and eid not in used:
+        used.add(eid)
+        pts = edges[eid]['points']
+        seq = [Vector(p) for p in (pts if end == 0 else list(reversed(pts)))]
+        corners.append(seq[0])
+        ordered.extend(seq if not ordered else seq[1:])
+        nxt_key = _region_quad_key(seq[-1], tol)
+        cands = [(e, en) for (e, en) in adj.get(nxt_key, []) if e not in used]
+        if not cands:
+            eid = None
+            break
+        eid, end = cands[0]
+    if len(used) != len(edge_ids):
+        return [], [], False
+    if not ordered or _region_quad_key(ordered[-1], tol) != start_key:
+        return [], [], False
+    return ordered, corners, True
+
+
+def _nearest_3d_for_2d(hit_2d, pts_2d, pts_3d):
+    best = None
+    best_d = None
+    for i, p in enumerate(pts_2d):
+        d = (p[0] - hit_2d[0]) ** 2 + (p[1] - hit_2d[1]) ** 2
+        if best_d is None or d < best_d:
+            best_d = d
+            best = i
+    return pts_3d[best] if best is not None else Vector((0.0, 0.0, 0.0))
+
+
+def assemble_region(edge_ids, edges, endpoint_tol=1e-5, unit_scale=1.0,
+                    min_area_mm2=1e-3):
+    """Validates selected edges as one closed region and diagnoses failures.
+
+    `unit_scale` converts polyline units to mm (0.001 for a mm->m scene) so gap
+    and area floors are reported in millimetres regardless of the scene scale.
+    """
+    ids = []
+    for raw in edge_ids:
+        try:
+            eid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if eid in edges and eid not in ids:
+            ids.append(eid)
+    build = RegionBuild(edge_ids=list(ids))
+    if not ids:
+        build.reason = 'no edges selected'
+        return build
+    build.polylines = [[Vector(p) for p in edges[e]['points']] for e in ids]
+    build.seam_used = any(edge_is_seam(edges[e], endpoint_tol) for e in ids)
+
+    if len(ids) == 1 and edge_is_closed(edges[ids[0]], endpoint_tol):
+        build.status = 'LOOP'
+        build.reason = ('single closed edge: a region needs at least two '
+                        'boundary edges')
+        return build
+
+    adj = _region_adjacency(ids, edges, endpoint_tol)
+    junction_keys = [k for k, lst in adj.items() if len(lst) > 2]
+    if junction_keys:
+        build.status = 'JUNCTION'
+        build.reason = ('%d junction vertex(es): more than two selected edges '
+                        'meet; corners break the chain') % len(junction_keys)
+        for k in junction_keys:
+            e, en = adj[k][0]
+            build.markers.append(Vector(edges[e]['points'][en]))
+        return build
+
+    open_ends = [(e, en) for lst in adj.values() if len(lst) == 1
+                 for (e, en) in lst]
+    if open_ends:
+        build.status = 'OPEN'
+        pts = [Vector(edges[e]['points'][en]) for (e, en) in open_ends]
+        build.open_ends = list(pts)
+        scale = max(float(unit_scale), 1e-12)
+        if len(pts) == 2:
+            build.gap_mm = (pts[0] - pts[1]).length / scale
+            build.reason = ('open chain: gap %.3fmm between the two ends'
+                           % build.gap_mm)
+        else:
+            gaps = [(pts[i] - pts[j]).length
+                    for i in range(len(pts)) for j in range(i + 1, len(pts))]
+            build.gap_mm = (min(gaps) if gaps else 0.0) / scale
+            build.reason = ('%d open ends: selection is not one chain (nearest '
+                            'gap %.3fmm)') % (len(pts), build.gap_mm)
+        build.markers.extend(pts)
+        return build
+
+    ordered, corners, ok = _walk_region_loop(ids, edges, adj, endpoint_tol)
+    if not ok:
+        build.status = 'OPEN'
+        build.reason = 'selection forms more than one closed loop'
+        return build
+
+    patch_sets = [set(int(p) for p in (edges[e].get('patch_ids') or []))
+                  for e in ids]
+    common = set.intersection(*patch_sets) if patch_sets else set()
+    if len(common) != 1:
+        build.status = 'MULTI_FACE'
+        build.owner_patch_id = -1
+        build.reason = ('edges span %d CAD face(s); multi-face regions are out '
+                        'of scope for M2 (M2c)'
+                        % len(set().union(*patch_sets)))
+        return build
+    build.owner_patch_id = int(next(iter(common)))
+    build.corners = corners
+    build.points_3d = ordered
+
+    normal = _newell_normal(corners)
+    if normal.length < 1e-9:
+        # A self-intersecting boundary (bow-tie) cancels the Newell sum, so
+        # fall back to the first non-degenerate triangle before deciding the
+        # region is degenerate; self-intersection is checked below.
+        normal = _fallback_normal(ordered)
+    if normal.length < 1e-9:
+        build.status = 'DEGENERATE'
+        build.reason = 'boundary is collinear; no stable region plane'
+        return build
+    u_axis, v_axis = _plane_basis(normal)
+    origin = corners[0]
+    build.corners_2d = [((p - origin).dot(u_axis), (p - origin).dot(v_axis))
+                        for p in corners]
+    build.points_2d = [((p - origin).dot(u_axis), (p - origin).dot(v_axis))
+                       for p in ordered]
+
+    # Self-intersection first: area/score are meaningless on a crossing loop.
+    cross = _first_self_intersection_2d(build.points_2d)
+    if cross is not None:
+        build.status = 'SELF_INTERSECT'
+        build.reason = ('boundary crosses itself near (%.3f, %.3f) in the '
+                        'region plane') % cross
+        build.markers.append(_nearest_3d_for_2d(cross, build.points_2d,
+                                                build.points_3d))
+        return build
+
+    scale = max(float(unit_scale), 1e-12)
+    area_mm2 = abs(topology.signed_area_2d(build.corners_2d)) / (scale * scale)
+    if area_mm2 < float(min_area_mm2):
+        build.status = 'DEGENERATE'
+        build.reason = ('region area %.4fmm^2 is below the %.4fmm^2 floor'
+                        % (area_mm2, min_area_mm2))
+        return build
+
+    build.status = 'READY'
+    build.reason = 'closed region on face %d (%d edges)' % (
+        build.owner_patch_id, len(ids))
+    return build
 
 
 def _project_pt_to_patch(patch_id, co_world, target_cache, strength, scale_factor):
