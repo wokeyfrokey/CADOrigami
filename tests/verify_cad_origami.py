@@ -790,6 +790,119 @@ def run_all():
     print(f"[PASS] 4n. Conjunction gate: unbuilt+open -> FAIL_INCOMPLETE; "
           f"open alone -> {rep_open.status}")
 
+    # 4o. M2a region assembly (pure functions; no build path). These are the
+    # states the overlay must make visible: tangent chain growth vs corner
+    # break, branch rejection, open selection with a measured gap, self-
+    # intersection, single closed-edge loops, seam propagation, and the ready
+    # rectangle. No scene state is touched.
+    import inspect
+    from cad_origami import classifier as _clf
+
+    def _edge(pts, role='FEATURE_CURVE', pids=(0,)):
+        return {
+            "points": [Vector(p) for p in pts],
+            "role": role,
+            "patch_ids": [int(p) for p in pids],
+        }
+
+    # Single source for the G1 threshold: the classifier's existing cos_tol.
+    assert rm.CHAIN_TANGENT_COS == 0.985, rm.CHAIN_TANGENT_COS
+    assert _clf.G1_COS_TOL == 0.985, _clf.G1_COS_TOL
+    assert inspect.signature(_clf.classify_edge_role).parameters["cos_tol"].default is _clf.G1_COS_TOL, (
+        "classify_edge_role must default to the shared G1_COS_TOL constant, not a literal"
+    )
+
+    # Tangent join vs corner break.
+    grow = {
+        0: _edge([(0, 0, 0), (1, 0, 0), (2, 0, 0)]),
+        1: _edge([(2, 0, 0), (3, 0, 0), (4, 0, 0)]),
+    }
+    assert sorted(rm.select_chain_from_edge(0, grow)) == [0, 1], (
+        "collinear edges did not grow into one chain"
+    )
+    grow[1] = _edge([(2, 0, 0), (2, 2, 0), (2, 3, 0)])
+    assert rm.select_chain_from_edge(0, grow) == [0], (
+        "a perpendicular corner was grown through instead of breaking the chain"
+    )
+
+    # Role short-circuit: classifier-declared tangent edges join even when the
+    # sampled chords meet at an angle (both roles are G1-class).
+    grow[0] = _edge([(0, 0, 0), (1, 0, 0), (2, 0, 0)], role="GUIDE_CURVE")
+    grow[1] = _edge([(2, 0, 0), (2, 2, 0)], role="FILLET_TANGENT_CURVE")
+    assert sorted(rm.select_chain_from_edge(0, grow)) == [0, 1], (
+        "G1-class roles did not short-circuit the tangent test"
+    )
+
+    # Branch: three edges at one vertex.
+    branch = {
+        0: _edge([(0, 1, 0), (1, 1, 0)]),
+        1: _edge([(1, 1, 0), (2, 1, 0)]),
+        2: _edge([(1, 1, 0), (1, 0, 0)]),
+    }
+    b_branch = rm.assemble_region([0, 1, 2], branch)
+    assert b_branch.status == "JUNCTION", b_branch.status
+    assert b_branch.markers, "junction reported without a marker point"
+
+    # Open selection: two open ends, gap measured between them.
+    open_sel = {
+        0: _edge([(0.0, 0.0, 0.0), (2.0, 0.0, 0.0)]),
+        1: _edge([(2.0, 0.0, 0.0), (2.0, 1.0, 0.0)]),
+        2: _edge([(2.0, 1.0, 0.0), (0.1, 1.0, 0.0)]),
+    }
+    b_open = rm.assemble_region([0, 1, 2], open_sel, unit_scale=1.0)
+    assert b_open.status == "OPEN", b_open.status
+    expected_gap = ((0.0 - 0.1) ** 2 + (0.0 - 1.0) ** 2) ** 0.5
+    assert abs(b_open.gap_mm - expected_gap) < 1e-4, (b_open.gap_mm, expected_gap)
+    assert "gap" in b_open.reason, b_open.reason
+
+    # Bow-tie: closed and degree-2, but the boundary crosses itself.
+    bowtie = {
+        0: _edge([(0, 0, 0), (2, 2, 0)]),
+        1: _edge([(2, 2, 0), (2, 0, 0)]),
+        2: _edge([(2, 0, 0), (0, 2, 0)]),
+        3: _edge([(0, 2, 0), (0, 0, 0)]),
+    }
+    b_bow = rm.assemble_region([0, 1, 2, 3], bowtie)
+    assert b_bow.status == "SELF_INTERSECT", b_bow.status
+
+    # A single closed edge is a loop, not a region; its one-patch adjacency
+    # makes it a seam-class edge and that flag must propagate.
+    loop = {0: _edge([(0, 0, 0), (1, 0, 0), (0.5, 1, 0), (0, 0, 0)],
+                     role="BOUNDARY_CURVE", pids=(0,))}
+    assert rm.edge_is_seam(loop[0], 1e-4) is True
+    assert rm.edge_is_seam(_edge([(0, 0, 0), (1, 0, 0)], pids=(0, 1)), 1e-4) is False
+    b_loop = rm.assemble_region([0], loop)
+    assert b_loop.status == "LOOP", b_loop.status
+    assert b_loop.seam_used is True
+
+    # Ready rectangle on one face.
+    rect = {
+        0: _edge([(0, 0, 0), (2, 0, 0)], pids=(3,)),
+        1: _edge([(2, 0, 0), (2, 1, 0)], pids=(3,)),
+        2: _edge([(2, 1, 0), (0, 1, 0)], pids=(3,)),
+        3: _edge([(0, 1, 0), (0, 0, 0)], pids=(3,)),
+    }
+    b_ready = rm.assemble_region([0, 1, 2, 3], rect)
+    assert b_ready.status == "READY", (b_ready.status, b_ready.reason)
+    assert len(b_ready.corners) == 4, len(b_ready.corners)
+    assert b_ready.owner_patch_id == 3
+    assert b_ready.gap_mm == 0.0
+    assert b_ready.seam_used is False
+    assert len(b_ready.points_2d) >= 5, "ready region is not a closed 2D loop"
+
+    # Multi-face: the patch-id intersection is empty.
+    multi = {
+        0: _edge([(0, 0, 0), (2, 0, 0)], pids=(0, 1)),
+        1: _edge([(2, 0, 0), (2, 1, 0)], pids=(1,)),
+        2: _edge([(2, 1, 0), (0, 1, 0)], pids=(1,)),
+        3: _edge([(0, 1, 0), (0, 0, 0)], pids=(0,)),
+    }
+    b_multi = rm.assemble_region([0, 1, 2, 3], multi)
+    assert b_multi.status == "MULTI_FACE", b_multi.status
+    assert b_multi.owner_patch_id == -1
+    print("[PASS] 4o. M2a region assembly: chain grow/break, branch, gap, "
+          "self-intersection, loop/seam, ready, multi-face")
+
     # Restore the post-4d mesh so steps 5/5a/6 keep their pre-M0 baseline.
     stale_mesh = props.retopo_object.data
     props.retopo_object.data = mesh_snapshot
