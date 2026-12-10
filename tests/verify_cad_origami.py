@@ -900,8 +900,21 @@ def run_all():
     b_multi = rm.assemble_region([0, 1, 2, 3], multi)
     assert b_multi.status == "MULTI_FACE", b_multi.status
     assert b_multi.owner_patch_id == -1
+
+    # Overlay smoke: ready and blocked previews must populate the existing
+    # tool-preview buffers (lines/tris/points/hud), no new GPU state.
+    from cad_origami import overlay as _ov
+    _ov.set_region_preview(b_ready, props)
+    assert _ov._TOOL_PREVIEW["active"], "ready preview is inactive"
+    assert _ov._TOOL_PREVIEW["lines"], "ready preview drew no chain lines"
+    assert _ov._TOOL_PREVIEW["tris"], "ready preview drew no region fill"
+    _ov.set_region_preview(b_branch, props)
+    assert _ov._TOOL_PREVIEW["lines"], "blocked preview drew no chain lines"
+    assert _ov._TOOL_PREVIEW["points"], "blocked preview drew no failure marker"
+    assert _ov._TOOL_PREVIEW["hud_lines"], "blocked preview drew no HUD"
+    _ov.clear_tool_preview()
     print("[PASS] 4o. M2a region assembly: chain grow/break, branch, gap, "
-          "self-intersection, loop/seam, ready, multi-face")
+          "self-intersection, loop/seam, ready, multi-face, overlay buffers")
 
     # Restore the post-4d mesh so steps 5/5a/6 keep their pre-M0 baseline.
     stale_mesh = props.retopo_object.data
