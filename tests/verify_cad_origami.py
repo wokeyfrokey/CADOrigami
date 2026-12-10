@@ -156,6 +156,31 @@ def run_all():
     assert props.stat_non_manifold == 0, f"Unexpected non-manifold edges: {props.stat_non_manifold}"
     print(f"[PASS] 4. Patch-aware remesh: {props.stat_quads} quads, {props.stat_tris} tris, {props.stat_ngons} ngons, max_dev={props.stat_max_dev_mm:.4f}mm")
 
+    # 4b. P0 additive rebuild: face INT layers must survive a mesh->bmesh
+    # round-trip, including the uniform-value (single-patch) and all-zero
+    # (patch 0 / layer default) cases this depends on.
+    rt_me = bpy.data.meshes.new("p0_layer_roundtrip")
+    rt_bm = bmesh.new()
+    va = rt_bm.verts.new((0.0, 0.0, 0.0))
+    vb = rt_bm.verts.new((1.0, 0.0, 0.0))
+    vc = rt_bm.verts.new((1.0, 1.0, 0.0))
+    vd = rt_bm.verts.new((0.0, 1.0, 0.0))
+    rt_bm.faces.new((va, vb, vc))
+    rt_bm.faces.new((va, vc, vd))
+    rt_lay = rt_bm.faces.layers.int.new("cad_origami_patch_id")
+    for f in rt_bm.faces:
+        f[rt_lay] = 0
+    rt_bm.to_mesh(rt_me)
+    rt_bm.free()
+    rt_bm2 = bmesh.new()
+    rt_bm2.from_mesh(rt_me)
+    rt_lay2 = rt_bm2.faces.layers.int.get("cad_origami_patch_id")
+    assert rt_lay2 is not None and all(f[rt_lay2] == 0 for f in rt_bm2.faces), \
+        "uniform INT face layer lost across to_mesh/from_mesh round-trip"
+    rt_bm2.free()
+    bpy.data.meshes.remove(rt_me)
+    print("[PASS] 4b. Face INT layer reifies across from_mesh round-trip (uniform/zero case)")
+
     # 5. Face gizmo controls: Quad Density, Relieve Edges, N-Gon Relief, Lock/Match
     # Select a CAD face
     target = planar[0]
@@ -169,8 +194,36 @@ def run_all():
     props.face_density = 5
     props.match_neighbor_density = True
     props.lock_shared_boundaries = True
+
+    # P0: capture per-patch face counts BEFORE the scoped remesh. A mesh
+    # reduced to just the target patch would pass any after-only manifold check.
+    def _patch_face_counts(obj):
+        bm_c = bmesh.new()
+        bm_c.from_mesh(obj.data)
+        lay_c = bm_c.faces.layers.int.get("cad_origami_patch_id")
+        assert lay_c is not None, "cad_origami_patch_id layer missing on retopo mesh"
+        counts = {}
+        for fc in bm_c.faces:
+            counts[int(fc[lay_c])] = counts.get(int(fc[lay_c]), 0) + 1
+        bm_c.free()
+        return counts
+
+    counts_before = _patch_face_counts(retopo_obj)
+    target_pid = int(target.patch_id)
+    non_target_before = {pid: n for pid, n in counts_before.items() if pid != target_pid}
+    assert non_target_before, "expected faces from patches other than the density target before scoped remesh"
+
     res = bpy.ops.cad_origami.apply_face_density()
     assert res == {'FINISHED'}, res
+
+    counts_after = _patch_face_counts(retopo_obj)
+    lost = {pid: (n, counts_after.get(pid, 0)) for pid, n in non_target_before.items()
+            if counts_after.get(pid, 0) != n}
+    assert not lost, f"scoped remesh altered out-of-scope patch faces (pid: before->after) {lost}"
+    assert counts_after.get(target_pid, 0) > 0, "scoped remesh deleted in-scope faces without regenerating"
+    bpy.ops.cad_origami.validate_retopo()
+    assert props.stat_non_manifold == 0, f"scoped remesh left non-manifold edges: {props.stat_non_manifold}"
+    print(f"[PASS] 5a. Additive scoped remesh: {len(non_target_before)} out-of-scope patches preserved, target regenerated")
 
     props.face_relief = 0.35
     res = bpy.ops.cad_origami.relieve_face_edges()
@@ -208,7 +261,7 @@ def run_all():
     assert res == {'FINISHED'}
     bpy.ops.cad_origami.validate_retopo()
     assert props.stat_max_dev_mm < 1.0, f"Deviation too high after snap: {props.stat_max_dev_mm}"
-    print(f"[PASS] 6. Edge easing & CAD snap: status={props.stat_status}, max_dev={props.stat_max_dev_mm:.4f}mm")
+    print(f"[PASS] 6. Edge easing & CAD snap: status={props.stat_status}, max_dev={props.stat_max_dev_mm:.4f}mm, nonmanifold={props.stat_non_manifold}, flipped={props.stat_flipped_normals}")
 
     # 7. Validation CSV Export & clean unregister
     csv_path = os.path.join(TEMP_DIR, "validation.csv")

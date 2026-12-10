@@ -15,6 +15,7 @@ and boundary curves:
 
 import json
 import math
+import os
 import bpy
 import bmesh
 from mathutils import Vector
@@ -687,10 +688,118 @@ def resolve_target_patches(context, settings, scope='ALL_VISIBLE'):
     return [by_id[pid] for pid in sorted(selected_ids) if pid in by_id]
 
 
+def _face_int_layer(bm, mesh, name, create=True):
+    """Return the per-face INT bmesh layer `name`.
+
+    Layers created by earlier runs round-trip through `to_mesh`/`from_mesh` as
+    mesh attributes (verified on Blender 5.3 headless: uniform-value layers,
+    including the all-zero default, reify as per-element bmesh layers). If the
+    bmesh layer is absent but a FACE-domain INT attribute of that name exists
+    on `mesh`, reify it explicitly. A foreign attribute colliding on the name
+    with another domain/type returns None instead of producing a poisoned layer.
+    """
+    layer = bm.faces.layers.int.get(name)
+    if layer is not None:
+        return layer
+    if mesh is not None:
+        attr = mesh.attributes.get(name)
+        if attr is not None and getattr(attr, "domain", "") == 'FACE':
+            dtype = getattr(attr, "data_type", None)
+            if dtype is None:
+                # Blender 5.3 removed Attribute.type; the class name carries dtype.
+                dtype = type(attr).__name__.replace("Attribute", "").upper()
+            if dtype == 'INT':
+                try:
+                    layer = bm.faces.layers.int.new(name)
+                    bm.faces.ensure_lookup_table()
+                    for i in range(len(mesh.polygons)):
+                        bm.faces[i][layer] = int(attr.data[i].value)
+                    return layer
+                except Exception:
+                    return None
+    if create:
+        return bm.faces.layers.int.new(name)
+    return None
+
+
+def _delete_patch_faces(bm, patch_layer, pids):
+    """Delete faces tagged with any patch id in `pids`, then verts left faceless.
+
+    Uses `context='FACES'`, which removes only elements that lose all their
+    links: verts on a shared CAD boundary survive because the out-of-scope
+    neighbor still references them. The loose-vert sweep afterwards is not
+    redundant -- face-domain deletion cannot reach verts that were created by
+    a sibling but never received a face (orphaned mid-generation, or manual
+    leftovers from a prior bug).
+    """
+    doomed = [f for f in bm.faces if f[patch_layer] in pids]
+    if doomed:
+        bmesh.ops.delete(bm, geom=doomed, context='FACES')
+    loose = [v for v in bm.verts if not v.link_faces]
+    if loose:
+        bmesh.ops.delete(bm, geom=loose, context='VERTS_ONLY')
+
+
+def _step_stamp_matches(retopo_obj, settings):
+    """True when the retopo mesh was last written from the current STEP file.
+
+    The mesh datablock survives re-imports while `patches` is rebuilt with
+    positional ids, so additive preservation is only safe when the geometry in
+    the mesh and the patch rows describing it came from the same file. Path +
+    size + mtime catches the same-path external-edit case. A missing stamp
+    (mesh predates P0) forces a full rebuild; a failed `os.stat` (file moved
+    or deleted) degrades to path-only comparison rather than destroying a mesh
+    whose content still matches the rows.
+    """
+    if "cad_origami_step_path" not in retopo_obj:
+        return False
+    if str(retopo_obj["cad_origami_step_path"]) != str(settings.step_filepath):
+        return False
+    size = int(retopo_obj.get("cad_origami_step_size", -1))
+    mtime_s = int(retopo_obj.get("cad_origami_step_mtime_s", -1))
+    if size < 0 or mtime_s < 0:
+        return True
+    try:
+        st = os.stat(settings.step_filepath)
+    except OSError:
+        return True
+    return int(st.st_size) == size and int(st.st_mtime) == mtime_s
+
+
+def _write_step_stamp(retopo_obj, settings):
+    """Stamp the mesh with the STEP file the written geometry was built from.
+
+    mtime is stored as whole seconds: Blender ID properties are int32, and
+    `st_mtime_ns`/`st_mtime_ms` both overflow them (verified live on 5.3).
+    Second granularity is the file-staleness resolution this guard needs;
+    size is the companion check for same-second content swaps. A path-only
+    stamp (-1 sentinels) still catches re-imports of a different file.
+    """
+    retopo_obj["cad_origami_step_path"] = str(settings.step_filepath)
+    try:
+        st = os.stat(settings.step_filepath)
+        retopo_obj["cad_origami_step_size"] = int(st.st_size)
+        retopo_obj["cad_origami_step_mtime_s"] = int(st.st_mtime)
+    except (OSError, OverflowError):
+        retopo_obj["cad_origami_step_size"] = -1
+        retopo_obj["cad_origami_step_mtime_s"] = -1
+
+
 def remesh_patches(context, settings, scope='ALL_VISIBLE'):
     """
     Executes patch-aware quad remeshing over `scope` ('ALL_VISIBLE', 'SELECTED', 'FROM_CURVE').
     Builds/updates `settings.retopo_object` and returns a summary dict.
+
+    Additive rebuild: when the existing retopo mesh was last written from the
+    current STEP file and shared-boundary welding is available (or the scope
+    covers every visible patch), only in-scope patch faces are deleted and
+    regenerated; out-of-scope geometry is preserved. Otherwise falls back to
+    the legacy full rebuild. A run that generates zero faces never writes.
+
+    Known limitation: face provenance is the `cad_origami_patch_id` int layer,
+    whose absent-face default (0) collides with the legitimate patch id 0. A
+    scoped rebuild that includes patch 0 also regenerates manual faces that
+    carry the default tag; pre-P0 behavior destroyed them unconditionally.
     """
     target_patches = resolve_target_patches(context, settings, scope=scope)
     if not target_patches:
@@ -705,9 +814,45 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
 
     curve_by_eid = _build_curve_lookup(settings)
 
+    retopo_obj = settings.retopo_object
+    if retopo_obj is None or retopo_obj.type != 'MESH' or retopo_obj.name not in bpy.data.objects:
+        retopo_obj = None
+    additive = (
+        retopo_obj is not None
+        # Scoped additive rebuild is only correct when the weld below can
+        # re-join regenerated boundary verts to preserved neighbor verts.
+        # With weld off, ALL_VISIBLE additive output equals the legacy full
+        # rebuild (per-patch islands -- no cross-run accumulation, since the
+        # pre-pass frees every in-scope face and its orphaned verts), so it
+        # stays additive; narrower scopes fall back to the legacy behavior.
+        and (settings.auto_merge_threshold > 0.0 or scope == 'ALL_VISIBLE')
+        and _step_stamp_matches(retopo_obj, settings)
+    )
+
     bm = bmesh.new()
-    patch_layer = bm.faces.layers.int.new("cad_origami_patch_id")
-    ptype_layer = bm.faces.layers.int.new("cad_origami_patch_type")
+    if additive:
+        bm.from_mesh(retopo_obj.data)
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        if _face_int_layer(bm, retopo_obj.data, "cad_origami_patch_id", create=False) is None:
+            # No per-face provenance in this mesh: the pre-pass could not
+            # identify the scope's old faces. Degrade to a full rebuild.
+            bm.free()
+            bm = bmesh.new()
+            additive = False
+    if additive:
+        patch_layer = bm.faces.layers.int.get("cad_origami_patch_id")
+        ptype_layer = _face_int_layer(bm, retopo_obj.data, "cad_origami_patch_type")
+        # Delete prior geometry of in-scope patches only; the generation loop
+        # below recreates it and the weld re-joins the shared boundary.
+        scope_pids = set()
+        for p_item in target_patches:
+            scope_pids.add(int(p_item.patch_id))
+        _delete_patch_faces(bm, patch_layer, scope_pids)
+    else:
+        patch_layer = _face_int_layer(bm, None, "cad_origami_patch_id")
+        ptype_layer = _face_int_layer(bm, None, "cad_origami_patch_type")
 
     mat_slot_map = {
         'PLANAR_FACE': 0,
@@ -768,51 +913,62 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
 
         faces_total += created
 
-    # Weld shared boundary vertices across patches (locked boundaries respected by caller scope)
-    if settings.auto_merge_threshold > 0.0 and len(bm.verts) > 0:
-        bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=float(settings.auto_merge_threshold))
-
-    # Fix face normals against underlying CAD surfaces
-    bm.normal_update()
-    for f in bm.faces:
-        pid = f[patch_layer]
-        res = target_cache.project_point(f.calc_center_median(), patch_id=pid)
-        if res is not None:
-            _loc, surf_n, _d, _mpid = res
-            if f.normal.dot(surf_n) < 0.0:
-                f.normal_flip()
-
-    # Mark patch boundary edges sharp / seam when requested
-    if settings.respect_patch_boundaries:
-        for e in bm.edges:
-            if len(e.link_faces) == 2:
-                if e.link_faces[0][patch_layer] != e.link_faces[1][patch_layer]:
-                    e.smooth = False
-            else:
-                e.smooth = False
-
-    bm.normal_update()
-
-    # Write into target retopo object (or create one)
-    retopo_obj = settings.retopo_object
-    if retopo_obj is None or retopo_obj.type != 'MESH' or retopo_obj.name not in bpy.data.objects:
+    # Resolve or create the retopo object BEFORE the zero-output bail, so an
+    # empty run still reports a real object name and the bail leaves the
+    # existing mesh completely untouched.
+    if retopo_obj is None:
         mesh = bpy.data.meshes.new("CADOrigami_Retopo_Mesh")
         retopo_obj = bpy.data.objects.new("CADOrigami_Retopo", mesh)
         context.collection.objects.link(retopo_obj)
         settings.retopo_object = retopo_obj
 
-    bm.to_mesh(retopo_obj.data)
-    bm.free()
+    if faces_total == 0:
+        # Nothing generated: do not weld, rewrite, or dirty the mesh. The
+        # additive pre-pass's deletions lived only in this transient bmesh
+        # (freed here), so the mesh datablock still holds the previous
+        # geometry, open boundaries and all. Summary counters below report
+        # the preserved mesh, not the failed attempt.
+        bm.free()
+    else:
+        # Weld shared boundary vertices across patches (locked boundaries respected by caller scope)
+        if settings.auto_merge_threshold > 0.0 and len(bm.verts) > 0:
+            bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=float(settings.auto_merge_threshold))
 
-    mats = get_or_create_semantic_materials(settings)
-    retopo_obj.data.materials.clear()
-    for m in mats:
-        retopo_obj.data.materials.append(m)
+        # Fix face normals against underlying CAD surfaces
+        bm.normal_update()
+        for f in bm.faces:
+            pid = f[patch_layer]
+            res = target_cache.project_point(f.calc_center_median(), patch_id=pid)
+            if res is not None:
+                _loc, surf_n, _d, _mpid = res
+                if f.normal.dot(surf_n) < 0.0:
+                    f.normal_flip()
 
-    retopo_obj.data.update()
-    bpy.ops.object.select_all(action='DESELECT')
-    retopo_obj.select_set(True)
-    context.view_layer.objects.active = retopo_obj
+        # Mark patch boundary edges sharp / seam when requested
+        if settings.respect_patch_boundaries:
+            for e in bm.edges:
+                if len(e.link_faces) == 2:
+                    if e.link_faces[0][patch_layer] != e.link_faces[1][patch_layer]:
+                        e.smooth = False
+                else:
+                    e.smooth = False
+
+        bm.normal_update()
+
+        bm.to_mesh(retopo_obj.data)
+        bm.free()
+
+        mats = get_or_create_semantic_materials(settings)
+        retopo_obj.data.materials.clear()
+        for m in mats:
+            retopo_obj.data.materials.append(m)
+
+        _write_step_stamp(retopo_obj, settings)
+
+        retopo_obj.data.update()
+        bpy.ops.object.select_all(action='DESELECT')
+        retopo_obj.select_set(True)
+        context.view_layer.objects.active = retopo_obj
 
     quads = sum(1 for p in retopo_obj.data.polygons if len(p.vertices) == 4)
     tris = sum(1 for p in retopo_obj.data.polygons if len(p.vertices) == 3)
