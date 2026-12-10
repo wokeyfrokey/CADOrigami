@@ -124,6 +124,33 @@ def _build_sphere_cap_step_file(step_path):
     assert status == IFSelect_RetDone, f"STEPControl_Writer failed: {status}"
 
 
+def _build_pocket_step_file(step_path):
+    """Writes a 40x25x15 block with a 10x9 pocket cut 5mm into the top face.
+
+    The top planar face keeps its outer wire and gains an inner (pocket rim)
+    wire, so it is ONE planar face with 8 boundary edges. Selecting the four rim
+    edges is an interior region: the loop lies inside the face, is not the
+    imported boundary, and fills only the pocket footprint. This is the first
+    fixture where a committed region differs from what import already gives.
+    """
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.gp import gp_Pnt
+    from OCP.STEPControl import STEPControl_Writer, STEPControl_AsIs
+    from OCP.IFSelect import IFSelect_RetDone
+
+    block = BRepPrimAPI_MakeBox(40.0, 25.0, 15.0).Shape()
+    pocket = BRepPrimAPI_MakeBox(gp_Pnt(15.0, 8.0, 10.0), 10.0, 9.0, 10.0).Shape()
+    cut = BRepAlgoAPI_Cut(block, pocket)
+    cut.Build()
+    assert cut.IsDone(), "BRepAlgoAPI_Cut failed"
+
+    writer = STEPControl_Writer()
+    writer.Transfer(cut.Shape(), STEPControl_AsIs)
+    status = writer.Write(step_path)
+    assert status == IFSelect_RetDone, f"STEPControl_Writer failed: {status}"
+
+
 def run_all():
     _load_bundled_wheels()
     pkg = _load_cad_origami_package()
@@ -1306,12 +1333,12 @@ def run_all():
         chain_u = rm.select_chain_from_edge(eid, edges_u, endpoint_tol=tol_u)
         assert chain_u == [eid], (eid, chain_u)
 
-    props.region_edge_ids = "[]"
+    props.selection_edge_ids = "[]"
     props.region_status = ""
     props.region_expected_route = ""
     hover_chain, hover_build = _ops.grow_region_hover(props, cap_eids[0], [])
     assert hover_chain == [cap_eids[0]], hover_chain
-    assert props.region_edge_ids == "[]", props.region_edge_ids
+    assert props.selection_edge_ids == "[]", props.selection_edge_ids
     assert props.region_status == "", props.region_status
     assert hover_build is not None and hover_build.status == 'OPEN', hover_build
 
@@ -1338,13 +1365,19 @@ def run_all():
     assert _ops._commit_region_to_face(props, build_u) is True
     cap_row = next(p for p in props.patches
                    if p.patch_type != 'CURVE' and int(p.patch_id) == cap_pid)
+    # M2c moved the commit target to the per-face override. On the cap the
+    # region equals the imported boundary, so `edge_ids` is unchanged by
+    # construction; `region_edge_ids` is the field the dispatch now reads.
+    assert sorted(int(e) for e in json.loads(cap_row.region_edge_ids)) == sorted(cap_eids), \
+        cap_row.region_edge_ids
     assert sorted(int(e) for e in json.loads(cap_row.edge_ids)) == sorted(cap_eids), \
         cap_row.edge_ids
     assert cap_row.selected is True
     assert props.selected_entity_type == 'FACE'
     assert props.selected_cad_face_id == cap_pid
     print("[PASS] 8d. M2b accumulate: 4 corner-broken clicks -> READY/COONS "
-          "(1-3 OPEN, shift removes), hover writes no scene state, face row committed")
+          "(1-3 OPEN, shift removes), hover writes no scene state, "
+          "commit writes region_edge_ids and preserves edge_ids")
 
     # 8e. M2b fold guard: a mis-ordered 4-edge chain still closes, and before
     # M2b the route built it. The fold lives in the Coons parameterization --
@@ -1397,6 +1430,115 @@ def run_all():
     bm_fold.free()
     print(f"[PASS] 8e. M2b fold guard: sound chain -> {made} faces; "
           f"swapped e1/e3 -> 0 faces + {err_fold.split(':')[0]} (rolled back)")
+
+    # 8f. M2c interior region: the pocketed block's top face has an outer wire
+    # and an inner (pocket rim) wire -- one 8-edge imported boundary. Selecting
+    # only the rim is a loop the CAD did not hand the face as its build loop.
+    # M2b's commit overwrote `edge_ids`, which would destroy the outer wire;
+    # M2c keeps it and writes the region to a per-face override.
+    pocket_path = os.path.join(TEMP_DIR, "pocket.step")
+    _build_pocket_step_file(pocket_path)
+    props.retopo_object = None
+    res = bpy.ops.cad_origami.import_step(filepath=pocket_path)
+    assert res == {'FINISHED'}, res
+
+    unit_s = float(props.scale_factor)
+
+    def _mm(p, scale_):
+        return (p.x / scale_, p.y / scale_, p.z / scale_)
+
+    upward = [p for p in props.patches
+              if p.patch_type == 'PLANAR_FACE' and p.normal[2] > 0.9]
+    assert upward, [(int(p.patch_id), tuple(p.normal)) for p in props.patches
+                    if p.patch_type != 'CURVE']
+    top = max(upward, key=lambda p: p.area_mm2)
+    top_pid = int(top.patch_id)
+    imported_eids = [int(e) for e in json.loads(top.edge_ids)]
+    assert len(imported_eids) == 8, (len(imported_eids), imported_eids)
+
+    edges_p, scale_p, tol_p = _ops._region_edges_and_scale(props)
+    rim_eids, outline_eids = [], []
+    for eid in imported_eids:
+        pts_p = edges_p[int(eid)]["points"]
+        inside = all(14.5 <= _mm(p, scale_p)[0] <= 25.5
+                     and 7.5 <= _mm(p, scale_p)[1] <= 17.5
+                     and abs(_mm(p, scale_p)[2] - 15.0) < 0.1
+                     for p in pts_p)
+        (rim_eids if inside else outline_eids).append(int(eid))
+    assert len(rim_eids) == 4 and len(outline_eids) == 4, (rim_eids, outline_eids)
+
+    build_i = _ops.assemble_committed_region(props, rim_eids)
+    assert build_i.status == 'READY', (build_i.status, build_i.reason)
+    assert build_i.expected_route == 'PLANAR', build_i.expected_route
+    assert int(build_i.owner_patch_id) == top_pid, build_i.owner_patch_id
+
+    assert _ops._commit_region_to_face(props, build_i) is True
+    top_row = next(p for p in props.patches
+                   if p.patch_type != 'CURVE' and int(p.patch_id) == top_pid)
+    assert sorted(int(e) for e in json.loads(top_row.region_edge_ids)) == sorted(rim_eids), \
+        top_row.region_edge_ids
+    assert sorted(int(e) for e in json.loads(top_row.edge_ids)) == sorted(imported_eids), \
+        top_row.edge_ids
+    assert top_row.selected is True
+    print("[PASS] 8f. M2c interior commit: region_edge_ids = 4 rim edges, "
+          "edge_ids = 8 imported boundary preserved")
+
+    # 8g. Interior build: dispatch must honor the override. The assertion is on
+    # the built footprint, so on pre-M2c code (which reads only `edge_ids`) this
+    # builds the 8-edge top face -- a ~40x25 span -- and fails here.
+    have_override = hasattr(top_row, 'region_edge_ids')
+    if have_override:
+        top_row.region_edge_ids = json.dumps(rim_eids)
+    props.retopo_object = None
+    res_b = rm.remesh_patches(bpy.context, props, scope='SELECTED')
+    row_b = res_b["patch_diags"][top_pid]
+    assert row_b["strategy"] == 'PLANAR', row_b
+    assert row_b["status"] == 'OK', row_b
+    mesh_b = bpy.data.objects[res_b["object_name"]].data
+    xs_b = [v.co.x / unit_s for v in mesh_b.vertices]
+    ys_b = [v.co.y / unit_s for v in mesh_b.vertices]
+    span_x = max(xs_b) - min(xs_b)
+    span_y = max(ys_b) - min(ys_b)
+    assert span_x < 20.0, ("dispatch built the imported boundary, not the region",
+                           span_x, span_y)
+    assert span_y < 20.0, (span_x, span_y)
+    assert have_override, "patch item has no region_edge_ids field"
+    print(f"[PASS] 8g. M2c interior build: PLANAR/OK, footprint "
+          f"{span_x:.1f}x{span_y:.1f}mm inside the 10x9 pocket")
+
+    # 8h. Both fields coexist and the override wins: clearing `region_edge_ids`
+    # returns the same face to its imported boundary (the annulus around the
+    # pocket), which proves `edge_ids` survived the region commit.
+    if have_override:
+        top_row.region_edge_ids = "[]"
+    props.retopo_object = None
+    res_c = rm.remesh_patches(bpy.context, props, scope='SELECTED')
+    row_c = res_c["patch_diags"][top_pid]
+    assert row_c["status"] == 'OK', row_c
+    mesh_c = bpy.data.objects[res_c["object_name"]].data
+    xs_c = [v.co.x / unit_s for v in mesh_c.vertices]
+    ys_c = [v.co.y / unit_s for v in mesh_c.vertices]
+    span_xc = max(xs_c) - min(xs_c)
+    span_yc = max(ys_c) - min(ys_c)
+    assert span_xc > 35.0 and span_yc > 20.0, (span_xc, span_yc)
+    assert sorted(int(e) for e in json.loads(top_row.edge_ids)) == sorted(imported_eids), \
+        top_row.edge_ids
+    print(f"[PASS] 8h. M2c both fields: override cleared -> imported boundary "
+          f"build {span_xc:.1f}x{span_yc:.1f}mm (annulus), edge_ids intact")
+
+    # 8i. Esc clears/restores the per-face override from the modal snapshot;
+    # the imported boundary is never written by a commit, so nothing else moves.
+    class _ModalStub:
+        pass
+
+    stub = _ModalStub()
+    stub._saved_edge_ids = {top_pid: top_row.edge_ids}
+    stub._saved_region_ids = {top_pid: json.dumps(rim_eids)}
+    top_row.region_edge_ids = "[]"
+    _ops.CADORIGAMI_OT_select_cad_face._restore_face_edge_ids(stub, props)
+    restored = [int(e) for e in json.loads(top_row.region_edge_ids)]
+    assert sorted(restored) == sorted(rim_eids), restored
+    print("[PASS] 8i. M2c Esc restores the region override from the modal snapshot")
 
     # 9. Clean unregister.
     pkg.unregister()
