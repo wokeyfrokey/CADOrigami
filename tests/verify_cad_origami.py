@@ -99,6 +99,31 @@ def _build_test_step_file_with_hole(step_path):
     assert status == IFSelect_RetDone, f"STEPControl_Writer failed: {status}"
 
 
+def _build_sphere_cap_step_file(step_path):
+    """Writes a spherical cap: R=20 sphere common with a 20x20 aperture box.
+
+    The surviving spherical face is one 4-arc closed loop with G0 corners --
+    the M2b Coons selection target. (A literal quarter-sphere has two boundary
+    arcs, so it is not a 4-edge loop; this cap is the 4-arc fixture.)
+    """
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeSphere, BRepPrimAPI_MakeBox
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+    from OCP.gp import gp_Pnt
+    from OCP.STEPControl import STEPControl_Writer, STEPControl_AsIs
+    from OCP.IFSelect import IFSelect_RetDone
+
+    sphere = BRepPrimAPI_MakeSphere(20.0).Shape()
+    box = BRepPrimAPI_MakeBox(gp_Pnt(-10.0, -30.0, -10.0), 20.0, 60.0, 20.0).Shape()
+    common = BRepAlgoAPI_Common(sphere, box)
+    common.Build()
+    assert common.IsDone(), "BRepAlgoAPI_Common failed"
+
+    writer = STEPControl_Writer()
+    writer.Transfer(common.Shape(), STEPControl_AsIs)
+    status = writer.Write(step_path)
+    assert status == IFSelect_RetDone, f"STEPControl_Writer failed: {status}"
+
+
 def run_all():
     _load_bundled_wheels()
     pkg = _load_cad_origami_package()
@@ -882,7 +907,8 @@ def run_all():
         2: _edge([(2, 1, 0), (0, 1, 0)], pids=(3,)),
         3: _edge([(0, 1, 0), (0, 0, 0)], pids=(3,)),
     }
-    b_ready = rm.assemble_region([0, 1, 2, 3], rect)
+    b_ready = rm.assemble_region([0, 1, 2, 3], rect,
+                                 patch_types={3: 'PLANAR_FACE'})
     assert b_ready.status == "READY", (b_ready.status, b_ready.reason)
     assert len(b_ready.corners) == 4, len(b_ready.corners)
     assert b_ready.owner_patch_id == 3
@@ -1154,6 +1180,203 @@ def run_all():
     )
     print(f"[PASS] 8. Holed patch: built without covering the hole, "
           f"planner raise -> REJECTED + FAIL_INCOMPLETE, clean re-remesh -> {rep_hole_ok.status}")
+
+    # 8b. M2b region route gate. READY must mean the dispatch will build the
+    # selected loop; a 3-edge loop on a curved face is geometrically closed but
+    # has no route (Coons needs 4 edges), so the ghost must say UNSUPPORTED
+    # instead of promising a build that silently fills the whole face.
+    assert 'UNSUPPORTED' in rm.REGION_STATUSES, rm.REGION_STATUSES
+    assert rm.REGION_ROUTES == ('PLANAR', 'COONS'), rm.REGION_ROUTES
+    assert rm.region_expected_route('PLANAR_FACE', 3) == 'PLANAR'
+    assert rm.region_expected_route('CURVED_FACE', 4) == 'COONS'
+    assert rm.region_expected_route('CURVED_FACE', 3) == 'NONE'
+    assert rm.region_expected_route('FILLET', 6) == 'NONE'
+
+    tri = {
+        0: _edge([(0, 0, 0), (1, 0, 0)], pids=(0,)),
+        1: _edge([(1, 0, 0), (0.5, 1, 0)], pids=(0,)),
+        2: _edge([(0.5, 1, 0), (0, 0, 0)], pids=(0,)),
+    }
+    b_curved_tri = rm.assemble_region([0, 1, 2], tri, unit_scale=1.0,
+                                      patch_types={0: 'CURVED_FACE'})
+    assert b_curved_tri.status == 'UNSUPPORTED', (
+        b_curved_tri.status, b_curved_tri.reason)
+    assert b_curved_tri.expected_route == 'NONE'
+    assert b_curved_tri.patch_type == 'CURVED_FACE'
+    assert 'route' in b_curved_tri.reason.lower(), b_curved_tri.reason
+
+    # The same closed loop IS buildable on a planar face (any loop).
+    b_planar_tri = rm.assemble_region([0, 1, 2], tri, unit_scale=1.0,
+                                      patch_types={0: 'PLANAR_FACE'})
+    assert b_planar_tri.status == 'READY', (b_planar_tri.status, b_planar_tri.reason)
+    assert b_planar_tri.expected_route == 'PLANAR'
+
+    # 4 edges on a curved face is exactly the Coons route; 6 is not.
+    quad = {
+        0: _edge([(0, 0, 0), (1, 0, 0)], pids=(0,)),
+        1: _edge([(1, 0, 0), (1, 1, 0)], pids=(0,)),
+        2: _edge([(1, 1, 0), (0, 1, 0)], pids=(0,)),
+        3: _edge([(0, 1, 0), (0, 0, 0)], pids=(0,)),
+    }
+    b_curved_quad = rm.assemble_region([0, 1, 2, 3], quad, unit_scale=1.0,
+                                       patch_types={0: 'CURVED_FACE'})
+    assert b_curved_quad.status == 'READY', (b_curved_quad.status, b_curved_quad.reason)
+    assert b_curved_quad.expected_route == 'COONS'
+
+    hexagon = {}
+    hex_pts = [(0, 0, 0), (1, 0, 0), (1.5, 1, 0), (1, 2, 0),
+               (0, 2, 0), (-0.5, 1, 0), (0, 0, 0)]
+    for i in range(6):
+        hexagon[i] = _edge([hex_pts[i], hex_pts[i + 1]], pids=(0,))
+    b_curved_hex = rm.assemble_region(list(hexagon), hexagon, unit_scale=1.0,
+                                      patch_types={0: 'CURVED_FACE'})
+    assert b_curved_hex.status == 'UNSUPPORTED', (
+        b_curved_hex.status, b_curved_hex.reason)
+
+    # Without a face type there is no route promise, so nothing is READY. This
+    # is the bug the gate removes: a pure-geometry READY used to be a promise
+    # the builder could not keep.
+    b_untyped = rm.assemble_region([0, 1, 2, 3], quad, unit_scale=1.0)
+    assert b_untyped.status == 'UNSUPPORTED', b_untyped.status
+    print("[PASS] 8b. M2b route gate: curved 3/6-edge -> UNSUPPORTED, "
+          "curved 4-edge -> READY/COONS, planar tri -> READY/PLANAR, untyped -> UNSUPPORTED")
+
+    # 8c. M2b acceptance: the sphere∩box cap is a real 4-arc closed loop and the
+    # Coons route must build a quad grid that follows R=20 within 0.05mm with no
+    # folded cells. The build already worked before M2b (the probe measured
+    # COONS/OK/144 quads); this guard protects it while selection is added.
+    cap_path = os.path.join(TEMP_DIR, "sphere_cap.step")
+    _build_sphere_cap_step_file(cap_path)
+    props.retopo_object = None
+    res = bpy.ops.cad_origami.import_step(filepath=cap_path)
+    assert res == {'FINISHED'}, res
+    cap = next(p for p in props.patches
+               if p.patch_type != 'CURVE' and p.surface_type == 'Sphere'
+               and p.normal[1] > 0.9)
+    cap_pid = int(cap.patch_id)
+    cap_eids = [int(e) for e in json.loads(cap.edge_ids)]
+    assert len(cap_eids) == 4, cap_eids
+    assert abs(cap.radius_mm - 20.0) < 1e-6, cap.radius_mm
+    for item in props.patches:
+        if item.patch_type != 'CURVE':
+            item.selected = int(item.patch_id) == cap_pid
+    res = rm.remesh_patches(bpy.context, props, scope='SELECTED')
+    cap_diag = res["patch_diags"][cap_pid]
+    assert cap_diag["strategy"] == 'COONS', cap_diag
+    assert cap_diag["status"] == 'OK', cap_diag
+    cap_obj = bpy.data.objects[res["object_name"]]
+    cap_scale = float(props.scale_factor)
+    cap_faces = len(cap_obj.data.polygons)
+    cap_quads = sum(1 for f in cap_obj.data.polygons if len(f.vertices) == 4)
+    assert cap_faces == 144 and cap_quads == 144, (cap_faces, cap_quads)
+    cap_radial = [abs(v.co.length / cap_scale - 20.0)
+                  for v in cap_obj.data.vertices if v.co.length > 1e-9]
+    assert cap_radial, "cap build produced no non-origin vertices"
+    assert max(cap_radial) <= 0.05, max(cap_radial)
+    print(f"[PASS] 8c. M2b acceptance: R=20 cap -> COONS/OK, {cap_quads} quads, "
+          f"radial err max {max(cap_radial):.4f}mm <= 0.05mm")
+
+    # 8d. M2b accumulate-on-click: every cap arc is a G0 corner break, so a
+    # hover chain is exactly one edge; four clicks are the only way to close
+    # the loop. Hover must write no scene state (preview only).
+    from cad_origami import operators as _ops
+
+    edges_u, scale_u, tol_u = _ops._region_edges_and_scale(props)
+    for eid in cap_eids:
+        chain_u = rm.select_chain_from_edge(eid, edges_u, endpoint_tol=tol_u)
+        assert chain_u == [eid], (eid, chain_u)
+
+    props.region_edge_ids = "[]"
+    props.region_status = ""
+    props.region_expected_route = ""
+    hover_chain, hover_build = _ops.grow_region_hover(props, cap_eids[0], [])
+    assert hover_chain == [cap_eids[0]], hover_chain
+    assert props.region_edge_ids == "[]", props.region_edge_ids
+    assert props.region_status == "", props.region_status
+    assert hover_build is not None and hover_build.status == 'OPEN', hover_build
+
+    committed_u = []
+    for i, eid in enumerate(cap_eids):
+        committed_u = _ops.toggle_region_chain(committed_u, [eid])
+        build_u = _ops.assemble_committed_region(props, committed_u)
+        if i < 3:
+            assert build_u.status == 'OPEN', (i, build_u.status, build_u.reason)
+    assert build_u.status == 'READY', (build_u.status, build_u.reason)
+    assert build_u.expected_route == 'COONS', build_u.expected_route
+    assert sorted(build_u.edge_ids) == sorted(cap_eids), build_u.edge_ids
+
+    # Shift+LMB removes the chain again: the union must shrink back to OPEN.
+    committed_minus = _ops.toggle_region_chain(committed_u, [cap_eids[3]], remove=True)
+    build_minus = _ops.assemble_committed_region(props, committed_minus)
+    assert build_minus.status == 'OPEN', (build_minus.status, build_minus.reason)
+
+    # Commit (what a READY click does): region state + the owner face row, and
+    # the face becomes the active/selected target for Remesh Selected.
+    _ops._write_region_state(props, build_u)
+    assert props.region_status == 'READY'
+    assert props.region_expected_route == 'COONS'
+    assert _ops._commit_region_to_face(props, build_u) is True
+    cap_row = next(p for p in props.patches
+                   if p.patch_type != 'CURVE' and int(p.patch_id) == cap_pid)
+    assert sorted(int(e) for e in json.loads(cap_row.edge_ids)) == sorted(cap_eids), \
+        cap_row.edge_ids
+    assert cap_row.selected is True
+    assert props.selected_entity_type == 'FACE'
+    assert props.selected_cad_face_id == cap_pid
+    print("[PASS] 8d. M2b accumulate: 4 corner-broken clicks -> READY/COONS "
+          "(1-3 OPEN, shift removes), hover writes no scene state, face row committed")
+
+    # 8e. M2b fold guard: a mis-ordered 4-edge chain still closes, and before
+    # M2b the route built it. The fold lives in the Coons parameterization --
+    # projection maps it back onto the surface where every cell faces outward
+    # (0/144 opposed measured), so the build must be measured before it.
+    from cad_origami import rf_core as _rf
+
+    cap_cache = _rf.PatchTargetCache()
+    cap_cache.build_from_scene(bpy.context, visible_only=False)
+    cap_depsgraph = bpy.context.evaluated_depsgraph_get()
+    curve_by_eid_cap = {}
+    for item in props.patches:
+        if item.patch_type == 'CURVE':
+            for e in json.loads(item.edge_ids or "[]"):
+                curve_by_eid_cap[int(e)] = item
+    cap_polys = []
+    for eid in cap_eids:
+        c_item = curve_by_eid_cap[eid]
+        pts_c = rm._sample_curve_item_points(
+            c_item,
+            rm._desired_edge_segments(c_item, cap, props, cap_depsgraph),
+            cap_depsgraph)
+        cap_polys.append((pts_c, rm._curve_is_curved(c_item, cap_depsgraph)))
+    cap_chain = rm._chain_edge_polylines(cap_polys)[0]
+    assert len(cap_chain) == 4, len(cap_chain)
+
+    def _fold_bm():
+        bm_f = bmesh.new()
+        return (bm_f, bm_f.faces.layers.int.new("cad_origami_patch_id"),
+                bm_f.faces.layers.int.new("cad_origami_patch_type"))
+
+    bm_ok, lay_ok, pt_ok = _fold_bm()
+    made, err_ok = rm._attempt_route(
+        bm_ok, rm._remesh_4edge_coons_patch,
+        (cap, cap_chain, cap_cache, props, lay_ok, pt_ok, 1))
+    assert err_ok is None, err_ok
+    assert made == 144, made
+    bm_ok.free()
+
+    swapped_chain = [cap_chain[0], cap_chain[2], cap_chain[1], cap_chain[3]]
+    bm_fold, lay_fold, pt_fold = _fold_bm()
+    made_fold, err_fold = rm._attempt_route(
+        bm_fold, rm._remesh_4edge_coons_patch,
+        (cap, swapped_chain, cap_cache, props, lay_fold, pt_fold, 1))
+    assert made_fold == 0, f"a folded 4-edge chain built {made_fold} faces"
+    assert err_fold and "CoonsFoldError" in err_fold, err_fold
+    assert "folded" in err_fold, err_fold
+    assert len(bm_fold.faces) == 0 and len(bm_fold.verts) == 0, (
+        len(bm_fold.faces), len(bm_fold.verts))
+    bm_fold.free()
+    print(f"[PASS] 8e. M2b fold guard: sound chain -> {made} faces; "
+          f"swapped e1/e3 -> 0 faces + {err_fold.split(':')[0]} (rolled back)")
 
     # 9. Clean unregister.
     pkg.unregister()
