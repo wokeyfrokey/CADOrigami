@@ -1039,19 +1039,21 @@ def _coons_point(u, v, c_u0, c_u1, c_0v, c_1v):
 
 # Fold guard for the 4-edge Coons route. A chain whose segments are mis-ordered
 # or reversed still has closed endpoints, so the route happily builds it; the
-# fold shows up as cells wound against the CAD normal. Measured on the
+# fold shows up as cells wound against the rest of the grid. Measured on the
 # parameterized grid *before* the surface projection: every interior Coons
 # point is projected onto the face afterwards, which turns a folded frame into
 # overlapping sheets that still face outward (measured 0/144 opposed on the
 # built mesh for a chain with 38% folded cells), so a post-build normal test
-# cannot see it. -0.1 is validation.py's existing "opposed normal" threshold;
-# 5% tolerates a sliver without letting a whole folded strip through.
+# cannot see it. The reference is the grid's own dominant orientation, not the
+# CAD normal: a mirrored/clockwise chain is uniformly inverted and still valid.
+# -0.1 is validation.py's existing "opposed normal" threshold; 5% tolerates a
+# sliver without letting a whole folded strip through.
 COONS_FOLD_DOT = -0.1
 COONS_FOLD_MAX_FRACTION = 0.05
 
 
 class CoonsFoldError(RuntimeError):
-    """A 4-edge Coons chain folded: its (u,v) frame is wound against the face."""
+    """A 4-edge Coons chain folded: part of its (u,v) grid is wound backwards."""
 
 
 def _coons_reference_normal(patch_item, target_cache):
@@ -1068,7 +1070,15 @@ def _coons_reference_normal(patch_item, target_cache):
 
 
 def _coons_fold_fraction(grid_co, normal_ref):
-    """Fraction of Coons cells wound against `normal_ref`, and the cell count.
+    """Fraction of Coons cells that disagree with the grid's dominant orientation.
+
+    A fold is a cell wound against its neighbours. It is deliberately NOT
+    "wound against the CAD normal": the chain direction depends on how the CAD
+    edges were sampled, so a mirrored or clockwise loop produces a uniformly
+    inverted grid that is a valid parameterization (the -y cap on the test
+    fixture is 144/144 opposed to its own face normal and must build; the
+    dispatch flips face normals against the CAD surface afterwards). `normal_ref`
+    is only the axis the signs are measured on.
 
     Degenerate cells (zero area in the parameterization) are excluded: they
     carry no orientation and their sign is float noise. The fraction is
@@ -1080,20 +1090,23 @@ def _coons_fold_fraction(grid_co, normal_ref):
     """
     if normal_ref is None or len(grid_co) < 2 or len(grid_co[0]) < 2:
         return 0.0, 0
-    total = 0
-    folded = 0
+    dots = []
     for iu in range(len(grid_co) - 1):
         for iv in range(len(grid_co[0]) - 1):
             v00 = grid_co[iu][iv]
-            du = grid_co[iu + 1][iv] - v00
-            dv = grid_co[iu][iv + 1] - v00
-            n = du.cross(dv)
+            n = (grid_co[iu + 1][iv] - v00).cross(grid_co[iu][iv + 1] - v00)
             if n.length < 1e-12:
                 continue
-            total += 1
-            if n.normalized().dot(normal_ref) < COONS_FOLD_DOT:
-                folded += 1
-    return ((folded / total) if total else 0.0), total
+            dots.append(n.normalized().dot(normal_ref))
+    if not dots:
+        return 0.0, 0
+    balance = sum(dots)
+    if abs(balance) < 1e-9:
+        # The cell orientations cancel: there is no consistent frame at all.
+        return 1.0, len(dots)
+    sign = 1.0 if balance > 0.0 else -1.0
+    folded = sum(1 for d in dots if sign * d < -abs(COONS_FOLD_DOT))
+    return folded / len(dots), len(dots)
 
 
 def _remesh_4edge_coons_patch(bm, patch_item, chain, target_cache, settings, patch_layer, ptype_layer, mat_idx):
@@ -1153,8 +1166,8 @@ def _remesh_4edge_coons_patch(bm, patch_item, chain, target_cache, settings, pat
     fold_frac, cell_count = _coons_fold_fraction(grid_co, n_ref)
     if fold_frac > COONS_FOLD_MAX_FRACTION:
         raise CoonsFoldError(
-            "%d of %d Coons cells (%.1f%%) are wound against the CAD normal; "
-            "the 4-edge chain is folded or mis-ordered"
+            "%d of %d Coons cells (%.1f%%) are wound against the grid's "
+            "dominant orientation; the 4-edge chain is folded or mis-ordered"
             % (round(fold_frac * cell_count), cell_count, fold_frac * 100.0))
 
     grid = []
