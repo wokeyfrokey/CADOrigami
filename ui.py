@@ -24,6 +24,18 @@ def _resolve_icon(status):
     }.get(status, 'QUESTION')
 
 
+def _region_icon(status):
+    return {
+        'READY': 'CHECKMARK',
+        'OPEN': 'INFO',
+        'JUNCTION': 'ERROR',
+        'SELF_INTERSECT': 'ERROR',
+        'LOOP': 'ERROR',
+        'MULTI_FACE': 'ERROR',
+        'DEGENERATE': 'ERROR',
+    }.get(status, 'QUESTION')
+
+
 class CADORIGAMI_UL_patches(bpy.types.UIList):
     """Patch & Curve list displaying semantic classification, selection, and visibility."""
 
@@ -167,6 +179,14 @@ class CADORIGAMI_PT_patches(bpy.types.Panel):
             rrow.label(text=f"{active.resolve_score:.2f}")
             if active.resolve_reason:
                 rbox.label(text=active.resolve_reason, icon='INFO')
+
+        if props.region_status:
+            box = layout.box()
+            box.label(text=f"Region: {props.region_status}", icon=_region_icon(props.region_status))
+            if props.region_reason:
+                box.label(text=props.region_reason, icon='INFO')
+            if props.region_owner_patch_id >= 0:
+                box.label(text=f"Owner face: {props.region_owner_patch_id} | Gap: {props.region_gap_mm:.3f}mm")
 
 
 class CADORIGAMI_PT_remesh(bpy.types.Panel):

@@ -97,6 +97,15 @@ def _tag_redraw():
                 area.tag_redraw()
 
 
+def _clear_region_state(props):
+    """Drops the M2a hover candidate (committed selection is left alone)."""
+    props.region_edge_ids = "[]"
+    props.region_status = ""
+    props.region_reason = ""
+    props.region_owner_patch_id = -1
+    props.region_gap_mm = 0.0
+
+
 # ---------------------------------------------------------------------------
 # 1. STEP Import to Native Blender NURBS
 # ---------------------------------------------------------------------------
@@ -169,6 +178,56 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
             return ("EDGE", edge_hit)
         return None
 
+    def _pick_edge(self, context, event):
+        """Edge-only pick for hover chain preview (edges before faces)."""
+        region = context.region
+        rv3d = context.region_data
+        if region is None or rv3d is None:
+            return None
+        from . import cad_reference
+        coord = (event.mouse_region_x, event.mouse_region_y)
+        origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, coord)
+        direction = view3d_utils.region_2d_to_vector_3d(region, rv3d, coord)
+        return cad_reference.get_cache().raycast_edge(origin, direction, radius=0.015)
+
+    def _apply_region_hover(self, context, edge_id):
+        """Grows + validates the region under the cursor and previews it.
+
+        Hover-only by design: this writes `region_*`, not the committed edge
+        selection, so moving the mouse never changes what a click would select.
+        """
+        props = context.scene.cad_origami
+        try:
+            edge_id = int(edge_id)
+        except (TypeError, ValueError):
+            edge_id = -1
+        if edge_id < 0:
+            _clear_region_state(props)
+            overlay.clear_tool_preview()
+            return
+        from . import cad_reference
+        edges = remesher.region_edges_from_cache(cad_reference.get_cache())
+        if not edges:
+            _clear_region_state(props)
+            overlay.clear_tool_preview()
+            return
+        scale = float(getattr(props, 'scale_factor', 0.001) or 0.001)
+        tol = remesher.CHAIN_ENDPOINT_TOL_MM * scale
+        chain = remesher.select_chain_from_edge(edge_id, edges, endpoint_tol=tol)
+        if not chain:
+            _clear_region_state(props)
+            overlay.clear_tool_preview()
+            return
+        build = remesher.assemble_region(
+            chain, edges, endpoint_tol=tol, unit_scale=scale
+        )
+        props.region_edge_ids = json.dumps(chain)
+        props.region_status = build.status
+        props.region_reason = build.reason
+        props.region_owner_patch_id = int(build.owner_patch_id)
+        props.region_gap_mm = float(build.gap_mm)
+        overlay.set_region_preview(build, props)
+
     def _apply_hit(self, context, hit):
         props = context.scene.cad_origami
         from . import cad_reference
@@ -176,6 +235,8 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
             props.selected_entity_type = 'NONE'
             props.selected_cad_face_id = -1
             props.selected_edge_id = -1
+            _clear_region_state(props)
+            overlay.clear_tool_preview()
             for item in props.patches:
                 item.selected = False
             overlay.invalidate_cache(); _tag_redraw()
@@ -184,6 +245,8 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
         kind, data = hit
         if kind == 'FACE':
             fid = int(data["face_id"])
+            _clear_region_state(props)
+            overlay.clear_tool_preview()
             for i, item in enumerate(props.patches):
                 if item.patch_type != 'CURVE' and int(item.patch_id) == fid:
                     props.active_patch_index = i
@@ -239,11 +302,15 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
         if context.area is None or context.area.type != 'VIEW_3D':
             self.report({'WARNING'}, "Run Select CAD Face/Edge from the 3D viewport.")
             return {'CANCELLED'}
+        props = context.scene.cad_origami
+        _clear_region_state(props)
+        overlay.clear_tool_preview()
+        self._last_hover_eid = -1
         hit = self._pick(context, event)
         ok, msg = self._apply_hit(context, hit)
         self.report({'INFO'} if ok else {'WARNING'}, msg)
         context.window_manager.modal_handler_add(self)
-        context.area.header_text_set("CADOrigami: LMB select CAD face/edge | RMB/Esc finish")
+        context.area.header_text_set("CADOrigami: LMB select CAD face/edge | hover previews region chain | RMB/Esc finish")
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
@@ -252,14 +319,31 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
 
     def modal(self, context, event):
         if event.type in {'RIGHTMOUSE', 'ESC'}:
+            self._apply_region_hover(context, -1)
+            self._last_hover_eid = -1
             if context.area:
                 context.area.header_text_set(None)
             _tag_redraw()
             return {'FINISHED'}
+        if event.type == 'MOUSEMOVE' and context.area and context.area.type == 'VIEW_3D':
+            edge_hit = self._pick_edge(context, event)
+            eid = int(edge_hit["edge_id"]) if edge_hit else -1
+            if eid != getattr(self, "_last_hover_eid", -1):
+                self._last_hover_eid = eid
+                self._apply_region_hover(context, eid)
+                _tag_redraw()
+            return {'PASS_THROUGH'}
         if event.type == 'LEFTMOUSE' and event.value == 'PRESS' and context.area and context.area.type == 'VIEW_3D':
+            # Re-run hover for the clicked edge so a click without a preceding
+            # mouse-move still commits with region state present.
+            edge_hit = self._pick_edge(context, event)
+            eid = int(edge_hit["edge_id"]) if edge_hit else -1
+            self._last_hover_eid = eid
+            self._apply_region_hover(context, eid)
             hit = self._pick(context, event)
             ok, msg = self._apply_hit(context, hit)
             self.report({'INFO'} if ok else {'WARNING'}, msg)
+            _tag_redraw()
             return {'RUNNING_MODAL'}
         if event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'N', 'NUMPAD_PERIOD'}:
             return {'PASS_THROUGH'}

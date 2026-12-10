@@ -347,6 +347,24 @@ class CADOrigamiSettings(bpy.types.PropertyGroup):
         min=0.0, max=1.0,
         update=_on_overlay_setting_update,
     )
+    color_region_ready: FloatVectorProperty(
+        name="Region Ready Color",
+        description="Chain/region color when the selected edge loop can be resolved",
+        subtype='COLOR',
+        size=4,
+        default=(0.15, 0.95, 0.55, 0.35),
+        min=0.0, max=1.0,
+        update=_on_overlay_setting_update,
+    )
+    color_region_blocked: FloatVectorProperty(
+        name="Region Blocked Color",
+        description="Chain/region color when the selection is not a closed single-face region",
+        subtype='COLOR',
+        size=4,
+        default=(1.0, 0.35, 0.20, 0.25),
+        min=0.0, max=1.0,
+        update=_on_overlay_setting_update,
+    )
 
     # --- Patch-Aware Quad Remesher ---
     fillet_segments: IntProperty(
@@ -442,6 +460,15 @@ class CADOrigamiSettings(bpy.types.PropertyGroup):
     )
     selected_cad_face_id: IntProperty(name="Selected CAD Face ID", default=-1, min=-1)
     selected_edge_id: IntProperty(name="Selected CAD Edge ID", default=-1, min=-1)
+
+    # M2a region candidate: written on hover by `select_cad_face`, cleared on
+    # finish. `region_edge_ids` is the grown tangent-continuous chain (JSON).
+    # Read-only from the UI; the operator owns the values.
+    region_edge_ids: StringProperty(name="Region Edges (JSON)", default="[]")
+    region_status: StringProperty(name="Region Status", default="")
+    region_reason: StringProperty(name="Region Reason", default="")
+    region_owner_patch_id: IntProperty(name="Region Owner Face", default=-1, min=-1)
+    region_gap_mm: FloatProperty(name="Region Gap (mm)", default=0.0, min=0.0)
     gizmo_offset: FloatVectorProperty(
         name="Gizmo Origin",
         size=3,
