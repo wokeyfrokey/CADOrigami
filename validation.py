@@ -268,9 +268,18 @@ def write_validation_csv(out_path, settings, rep):
             "worst_aspect", "max_dev_mm", "avg_dev_mm",
         ):
             w.writerow([k, getattr(rep, k)])
+        # Read-only: derived from the last remesh pass, not recomputed here.
+        w.writerow([
+            "resolve_failed_patches",
+            sum(1 for p in settings.patches if p.resolve_status == 'FAILED'),
+        ])
         w.writerow([])
         w.writerow(["# Patches"])
-        w.writerow(["patch_id", "name", "patch_type", "auto_type", "surface_type", "radius_mm", "area_mm2", "visible"])
+        w.writerow([
+            "patch_id", "name", "patch_type", "auto_type", "surface_type",
+            "radius_mm", "area_mm2", "visible", "resolve_status",
+            "resolve_strategy", "resolve_score", "resolve_reason",
+        ])
         for p in settings.patches:
             w.writerow([
                 p.patch_id,
@@ -281,5 +290,9 @@ def write_validation_csv(out_path, settings, rep):
                 round(p.radius_mm, 4),
                 round(p.area_mm2, 4),
                 p.visible,
+                p.resolve_status,
+                p.resolve_strategy,
+                round(p.resolve_score, 4),
+                p.resolve_reason,
             ])
     return out_path

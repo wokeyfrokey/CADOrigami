@@ -23,6 +23,7 @@ from mathutils import Vector
 from . import rf_core
 from . import topology
 from . import cad_step
+from . import diagnostics
 
 
 PATCH_TYPE_TO_INT = {
@@ -785,6 +786,95 @@ def _write_step_stamp(retopo_obj, settings):
         retopo_obj["cad_origami_step_mtime_s"] = -1
 
 
+def _rollback_new_elements(bm, face_count, vert_count):
+    """Deletes bmesh elements appended after a snapshot (snapshot-and-slice).
+
+    The `_remesh_*` siblings are append-only: the only `bmesh.ops.delete` in
+    this module is the additive pre-pass in `_delete_patch_faces`, which runs
+    before generation. `face_count`/`vert_count` are element counts taken
+    immediately before a sibling call. If a future sibling deletes pre-snapshot
+    elements, the slice indices no longer identify appended geometry and this
+    assumption (and the assertion below) must be revisited.
+    """
+    if len(bm.faces) < face_count or len(bm.verts) < vert_count:
+        raise RuntimeError(
+            "remesh sibling deleted pre-snapshot geometry; "
+            "snapshot-and-slice rollback is invalid"
+        )
+    bm.faces.ensure_lookup_table()
+    bm.verts.ensure_lookup_table()
+    doomed_faces = list(bm.faces)[face_count:]
+    doomed_verts = list(bm.verts)[vert_count:]
+    if doomed_faces:
+        # 'FACES' removes faces and any verts/edges that lose all their links;
+        # sibling-created verts used only by sibling faces go with them.
+        bmesh.ops.delete(bm, geom=doomed_faces, context='FACES')
+    doomed_verts = [v for v in doomed_verts if v.is_valid]
+    if doomed_verts:
+        # Sweep verts that were created but never received a face (the
+        # zero-with-partial case, e.g. _remesh_planar_patch's internal except).
+        bmesh.ops.delete(bm, geom=doomed_verts, context='VERTS_ONLY')
+    bm.faces.ensure_lookup_table()
+    bm.edges.ensure_lookup_table()
+    bm.verts.ensure_lookup_table()
+
+
+def _attempt_route(bm, fn, args):
+    """Runs one remesh sibling with snapshot-and-slice rollback.
+
+    Returns `(created, error)`. `error` is None on success, or
+    "<ExceptionType>: <message>" when the sibling raised. On a raise, or on a
+    zero return, any elements the sibling appended are deleted so a FAILED
+    patch leaves no geometry -- the guarantee the per-patch diag reports.
+    """
+    face_count = len(bm.faces)
+    vert_count = len(bm.verts)
+    try:
+        created = fn(bm, *args)
+    except Exception as exc:  # noqa: BLE001 - per-route containment is the point
+        _rollback_new_elements(bm, face_count, vert_count)
+        return 0, "%s: %s" % (type(exc).__name__, exc)
+    if not created:
+        _rollback_new_elements(bm, face_count, vert_count)
+        return 0, None
+    return created, None
+
+
+def _recount_patch_diags(bm, patch_layer, target_cache, patch_diags,
+                         scale_mm, tolerance_mm):
+    """Post-weld recount: per-patch faces/ngons/deviation, then score.
+
+    Runs on the welded bmesh before it is written to the mesh, so the counts
+    reflect what the user will actually see. A patch that had faces in the
+    generation loop but lost all of them to welding is reported FAILED rather
+    than silently scored as if it still had geometry.
+    """
+    counts = {}
+    ngons = {}
+    devs = {}
+    for f in bm.faces:
+        pid = int(f[patch_layer])
+        counts[pid] = counts.get(pid, 0) + 1
+        if len(f.verts) > 4:
+            ngons[pid] = ngons.get(pid, 0) + 1
+        if target_cache is not None:
+            res = target_cache.project_point(f.calc_center_median(), patch_id=pid)
+            if res is not None:
+                devs.setdefault(pid, []).append(float(res[2]) * scale_mm)
+
+    for pid, diag in patch_diags.items():
+        diag["faces_created"] = counts.get(pid, 0)
+        diag["ngons"] = ngons.get(pid, 0)
+        vals = devs.get(pid, [])
+        diag["max_dev_mm"] = round(max(vals), 4) if vals else 0.0
+        diag["avg_dev_mm"] = round(sum(vals) / len(vals), 4) if vals else 0.0
+        if diag["faces_created"] == 0 and diag["status"] in ("OK", "FALLBACK"):
+            diag["status"] = "FAILED"
+            diag["reason"] = "weld removed all generated faces"
+        diagnostics.apply_score(diag, tolerance_mm)
+    return patch_diags
+
+
 def remesh_patches(context, settings, scope='ALL_VISIBLE'):
     """
     Executes patch-aware quad remeshing over `scope` ('ALL_VISIBLE', 'SELECTED', 'FROM_CURVE').
@@ -861,56 +951,120 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
         'CHAMFER': 3,
     }
 
-    # Pre-sample boundary curves once with synchronized segment counts
+    # One loop owns the exception guarantee: sampling and generation for a
+    # patch share the same boundary, so neither the pre-sample helpers nor the
+    # route dispatch can abort the run. (Sampling previously ran in a separate
+    # loop outside any try.)
     sampled_curve_cache = {}
-    for p_item in target_patches:
-        try:
-            eids = json.loads(p_item.edge_ids)
-        except Exception:
-            eids = []
-        for eid in eids:
-            eid = int(eid)
-            if eid in sampled_curve_cache:
-                continue
-            c_item = curve_by_eid.get(eid)
-            if c_item is None:
-                continue
-            seg_count = _desired_edge_segments(c_item, p_item, settings, depsgraph)
-            pts = _sample_curve_item_points(c_item, seg_count, depsgraph)
-            if pts:
-                sampled_curve_cache[eid] = (pts, _curve_is_curved(c_item, depsgraph))
-
     faces_total = 0
+    patch_diags = {}
+    patch_items_by_id = {int(p.patch_id): p for p in settings.patches}
+
     for p_item in target_patches:
+        pid = int(p_item.patch_id)
         mat_idx = mat_slot_map.get(p_item.patch_type, 1)
-        try:
-            eids = json.loads(p_item.edge_ids)
-        except Exception:
-            eids = []
-
-        edge_polys = []
-        for eid in eids:
-            entry = sampled_curve_cache.get(int(eid))
-            if entry is not None and len(entry[0]) >= 2:
-                edge_polys.append(entry)
-
-        loops = _chain_edge_polylines(edge_polys) if edge_polys else []
+        diag = diagnostics.make_diag(patch_id=pid, patch_type=p_item.patch_type)
         created = 0
+        strategy = 'NONE'
+        primary_tried = False
+        error = None
+        face_count_patch = len(bm.faces)
+        vert_count_patch = len(bm.verts)
 
-        if p_item.patch_type == 'PLANAR_FACE' and loops:
-            created = _remesh_planar_patch(
-                bm, p_item, loops, target_cache, settings, patch_layer, ptype_layer, mat_idx
-            )
-        elif p_item.patch_type in ('FILLET', 'CHAMFER', 'CURVED_FACE') and len(loops) == 1 and len(loops[0]) == 4:
-            created = _remesh_4edge_coons_patch(
-                bm, p_item, loops[0], target_cache, settings, patch_layer, ptype_layer, mat_idx
-            )
+        try:
+            try:
+                eids = json.loads(p_item.edge_ids)
+            except Exception:
+                eids = []
 
-        if created == 0:
-            created = _remesh_nurbs_uv_grid(
-                bm, p_item, target_cache, settings, depsgraph, patch_layer, ptype_layer, mat_idx
-            )
+            for eid in eids:
+                try:
+                    eid = int(eid)
+                except (TypeError, ValueError):
+                    continue
+                if eid in sampled_curve_cache:
+                    continue
+                c_item = curve_by_eid.get(eid)
+                if c_item is None:
+                    continue
+                seg_count = _desired_edge_segments(c_item, p_item, settings, depsgraph)
+                pts = _sample_curve_item_points(c_item, seg_count, depsgraph)
+                if pts:
+                    sampled_curve_cache[eid] = (pts, _curve_is_curved(c_item, depsgraph))
 
+            edge_polys = []
+            for eid in eids:
+                try:
+                    entry = sampled_curve_cache.get(int(eid))
+                except (TypeError, ValueError):
+                    entry = None
+                if entry is not None and len(entry[0]) >= 2:
+                    edge_polys.append(entry)
+
+            loops = _chain_edge_polylines(edge_polys) if edge_polys else []
+
+            if p_item.patch_type == 'PLANAR_FACE' and loops:
+                primary_tried = True
+                created, error = _attempt_route(
+                    bm, _remesh_planar_patch,
+                    (p_item, loops, target_cache, settings, patch_layer, ptype_layer, mat_idx),
+                )
+                if created:
+                    strategy = 'PLANAR'
+            elif (p_item.patch_type in ('FILLET', 'CHAMFER', 'CURVED_FACE')
+                  and len(loops) == 1 and len(loops[0]) == 4):
+                primary_tried = True
+                created, error = _attempt_route(
+                    bm, _remesh_4edge_coons_patch,
+                    (p_item, loops[0], target_cache, settings, patch_layer, ptype_layer, mat_idx),
+                )
+                if created:
+                    strategy = 'COONS'
+
+            if created == 0:
+                created, fb_error = _attempt_route(
+                    bm, _remesh_nurbs_uv_grid,
+                    (p_item, target_cache, settings, depsgraph, patch_layer, ptype_layer, mat_idx),
+                )
+                if created:
+                    strategy = 'NURBS_UV'
+                if fb_error:
+                    if error:
+                        error = "primary: %s; fallback: %s" % (error, fb_error)
+                    else:
+                        error = fb_error
+        except Exception as exc:  # noqa: BLE001 - non-sibling body boundary
+            # Non-sibling raisers: edge_ids conversion, the samplers,
+            # _chain_edge_polylines. Nothing here appends to bm, but roll back
+            # to the patch snapshot anyway so the zero-geometry guarantee holds
+            # even if that changes.
+            try:
+                _rollback_new_elements(bm, face_count_patch, vert_count_patch)
+            except Exception:
+                pass
+            error = "%s: %s" % (type(exc).__name__, exc)
+            created = 0
+            strategy = 'NONE'
+
+        if created > 0:
+            if primary_tried and strategy == 'NURBS_UV':
+                diag["status"] = 'FALLBACK'
+                if error:
+                    diag["reason"] = "primary route failed (%s); NURBS UV grid used" % error
+                else:
+                    diag["reason"] = "primary route produced no faces; NURBS UV grid used"
+            else:
+                diag["status"] = 'OK'
+        elif error is not None:
+            diag["status"] = 'FAILED'
+            diag["reason"] = error
+        else:
+            diag["status"] = 'REJECTED'
+            diag["reason"] = "no route produced faces"
+
+        diag["strategy"] = strategy
+        diag["faces_created"] = created
+        patch_diags[pid] = diag
         faces_total += created
 
     # Resolve or create the retopo object BEFORE the zero-output bail, so an
@@ -955,6 +1109,14 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
 
         bm.normal_update()
 
+        # Recount on the welded mesh, so per-patch faces/ngons/deviation and
+        # the derived score describe what the user will actually see.
+        scale_mm = 1.0 / max(1e-9, float(settings.scale_factor))
+        tolerance_mm = float(getattr(settings, 'validation_dev_tol_mm', 0.5))
+        _recount_patch_diags(
+            bm, patch_layer, target_cache, patch_diags, scale_mm, tolerance_mm
+        )
+
         bm.to_mesh(retopo_obj.data)
         bm.free()
 
@@ -970,6 +1132,20 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
         retopo_obj.select_set(True)
         context.view_layer.objects.active = retopo_obj
 
+    # Single atomic write pass. Every remeshed patch's resolve_* fields are
+    # written from its own diag, after the basket above has either committed
+    # the mesh or bailed. Field-by-field writes mid-loop could expose a row
+    # whose status says OK while its geometry is still being generated.
+    for pid, diag in patch_diags.items():
+        item = patch_items_by_id.get(pid)
+        if item is None:
+            continue
+        item.resolve_status = diag["status"]
+        item.resolve_strategy = diag["strategy"]
+        item.resolve_reason = diag["reason"][:1024]
+        item.resolve_quality = diagnostics.quality_json(diag)
+        item.resolve_score = float(diag["score"])
+
     quads = sum(1 for p in retopo_obj.data.polygons if len(p.vertices) == 4)
     tris = sum(1 for p in retopo_obj.data.polygons if len(p.vertices) == 3)
     ngons = sum(1 for p in retopo_obj.data.polygons if len(p.vertices) > 4)
@@ -982,4 +1158,5 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
         "tris": tris,
         "ngons": ngons,
         "object_name": retopo_obj.name,
+        "patch_diags": patch_diags,
     }

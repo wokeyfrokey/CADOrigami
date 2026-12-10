@@ -15,6 +15,15 @@ def _patch_icon(patch_type):
     }.get(patch_type, 'SURFACE_DATA')
 
 
+def _resolve_icon(status):
+    return {
+        'OK': 'CHECKMARK',
+        'FALLBACK': 'INFO',
+        'REJECTED': 'REMOVE',
+        'FAILED': 'ERROR',
+    }.get(status, 'QUESTION')
+
+
 class CADORIGAMI_UL_patches(bpy.types.UIList):
     """Patch & Curve list displaying semantic classification, selection, and visibility."""
 
@@ -35,6 +44,7 @@ class CADORIGAMI_UL_patches(bpy.types.UIList):
             row.prop(item, "selected", text="", emboss=True, icon='CHECKBOX_HLT' if item.selected else 'CHECKBOX_DEHLT')
             row.label(text=item.name, icon=_patch_icon(item.patch_type))
             row.label(text=item.surface_type)
+            row.label(text="", icon=_resolve_icon(item.resolve_status))
             row.prop(item, "visible", text="", emboss=False, icon='HIDE_OFF' if item.visible else 'HIDE_ON')
         elif self.layout_type == 'GRID':
             layout.alignment = 'CENTER'
@@ -147,6 +157,16 @@ class CADORIGAMI_PT_patches(bpy.types.Panel):
             ):
                 op = row.operator("cad_origami.override_patch_type", text=lbl)
                 op.new_type = ptype
+
+            # Read-only: the last remesh pass owns these fields.
+            rbox = box.box()
+            rrow = rbox.row(align=True)
+            rrow.label(text="Resolve:", icon=_resolve_icon(active.resolve_status))
+            rrow.label(text=active.resolve_status)
+            rrow.label(text=active.resolve_strategy)
+            rrow.label(text=f"{active.resolve_score:.2f}")
+            if active.resolve_reason:
+                rbox.label(text=active.resolve_reason, icon='INFO')
 
 
 class CADORIGAMI_PT_remesh(bpy.types.Panel):

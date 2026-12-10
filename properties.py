@@ -16,6 +16,8 @@ from bpy.props import (
 import json
 from mathutils import Vector
 
+from . import diagnostics
+
 
 PATCH_TYPE_ITEMS = [
     ('PLANAR_FACE', "Planar Face", "Planar CAD surface patch"),
@@ -160,6 +162,49 @@ class CADOrigamiPatchItem(bpy.types.PropertyGroup):
     center: FloatVectorProperty(name="Center", size=3, subtype='TRANSLATION', default=(0.0, 0.0, 0.0))
     normal: FloatVectorProperty(name="Normal", size=3, subtype='DIRECTION', default=(0.0, 0.0, 1.0))
     tangent: FloatVectorProperty(name="Tangent", size=3, subtype='DIRECTION', default=(1.0, 0.0, 0.0))
+
+    # --- Remesh resolution (M0 observability; written by remesher.py) ---
+    # Rows outside the last remesh scope keep their previous values, so an
+    # untouched row is not implied to have succeeded. A row that was never
+    # remeshed shows REJECTED / NONE / score 0.
+    resolve_status: EnumProperty(
+        name="Resolve Status",
+        description="Result of the last remesh attempt for this patch",
+        items=[
+            (s, {'OK': "OK", 'FALLBACK': "Fallback",
+                 'REJECTED': "Rejected", 'FAILED': "Failed"}.get(s, s),
+             "Resolve status %s" % s)
+            for s in diagnostics.RESOLVE_STATUSES
+        ],
+        default='REJECTED',
+    )
+    resolve_strategy: EnumProperty(
+        name="Resolve Strategy",
+        description="Route that produced this patch's geometry",
+        items=[
+            (s, {'PLANAR': "Planar", 'COONS': "Coons", 'NURBS_UV': "NURBS UV",
+                 'NONE': "None"}.get(s, s), "Strategy %s" % s)
+            for s in diagnostics.RESOLVE_STRATEGIES
+        ],
+        default='NONE',
+    )
+    resolve_reason: StringProperty(
+        name="Resolve Reason",
+        description="Why the status is what it is (failure text or fallback cause)",
+        default="",
+    )
+    resolve_quality: StringProperty(
+        name="Resolve Quality (JSON)",
+        description="Per-patch score breakdown: deviation and topology terms",
+        default="",
+    )
+    resolve_score: FloatProperty(
+        name="Resolve Score",
+        description="Per-patch quality 0..1 (0.7 deviation + 0.3 topology)",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+    )
 
 
 class CADOrigamiSettings(bpy.types.PropertyGroup):
