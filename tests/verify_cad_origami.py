@@ -555,6 +555,64 @@ def run_all():
     print(f"[PASS] 4h. Partial-return primary route rolled back, FALLBACK visible "
           f"(patch {planar_pid})")
 
+    # 4i. Hole-fill regression. The old `_remesh_planar_patch` swallowed every
+    # exception and then built ONE face from the outer loop only, discarding
+    # `inner_loops_3d` -- silently filling a hole. M1 removes the swallow and
+    # the n-gon fallback, so a planner failure must propagate and leave zero
+    # faces. This is the case the existing STEP cannot exercise (it has no
+    # holes); the patch is constructed in-memory.
+    from types import SimpleNamespace
+    from mathutils import Vector
+
+    def _holed_planar_input():
+        bm_h = bmesh.new()
+        pl_h = bm_h.faces.layers.int.new("cad_origami_patch_id")
+        ptl_h = bm_h.faces.layers.int.new("cad_origami_patch_type")
+        # Closed chains: the closing point repeats the first point, matching
+        # what `_chain_edge_polylines` produces (the last segment ends at the
+        # chain start).
+        outer = [Vector((0, 0, 0)), Vector((2, 0, 0)), Vector((2, 2, 0)),
+                 Vector((0, 2, 0)), Vector((0, 0, 0))]
+        inner = [Vector((0.5, 0.5, 0)), Vector((1.5, 0.5, 0)),
+                 Vector((1.5, 1.5, 0)), Vector((0.5, 1.5, 0)), Vector((0.5, 0.5, 0))]
+        loops_h = [[(outer, False)], [(inner, False)]]
+        return bm_h, loops_h, pl_h, ptl_h
+
+    hole_item = SimpleNamespace(
+        center=(0.0, 0.0, 0.0), normal=(0.0, 0.0, 1.0),
+        tangent=(1.0, 0.0, 0.0), patch_id=0, patch_type='PLANAR_FACE',
+    )
+    hole_settings = SimpleNamespace(
+        scale_factor=0.001, hole_collar=False, relax_iterations=2,
+        surface_snap_strength=0.0,
+    )
+    orig_planner = rm.topology.select_and_build_planar_topology
+
+    def _raise_planner(*_a, **_k):
+        raise RuntimeError("injected planner failure")
+
+    bm_h, loops_h, pl_h, ptl_h = _holed_planar_input()
+    rm.topology.select_and_build_planar_topology = _raise_planner
+    try:
+        hole_exc = None
+        try:
+            rm._remesh_planar_patch(
+                bm_h, hole_item, loops_h, None, hole_settings, pl_h, ptl_h, 0
+            )
+        except Exception as exc:
+            hole_exc = exc
+    finally:
+        rm.topology.select_and_build_planar_topology = orig_planner
+    assert hole_exc is not None, (
+        "_remesh_planar_patch swallowed the planner failure instead of raising"
+    )
+    assert len(bm_h.faces) == 0, (
+        f"planar route fell back to an outer-only face, filling the hole "
+        f"({len(bm_h.faces)} face(s))"
+    )
+    bm_h.free()
+    print("[PASS] 4i. Hole-fill regression: planner failure propagates, no fallback face")
+
     # Restore the post-4d mesh so steps 5/5a/6 keep their pre-M0 baseline.
     stale_mesh = props.retopo_object.data
     props.retopo_object.data = mesh_snapshot
