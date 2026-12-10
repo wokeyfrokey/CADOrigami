@@ -181,6 +181,75 @@ def run_all():
     bpy.data.meshes.remove(rt_me)
     print("[PASS] 4b. Face INT layer reifies across from_mesh round-trip (uniform/zero case)")
 
+    # 4c. Determinism: chain collection must not depend on bmesh allocation /
+    # creation order. Rebuild the step-4 mesh twice -- one copy with vertices
+    # and faces in reverse creation order -- run the same easing, and require an
+    # identical chain decomposition and identical coordinates. Catches the
+    # id()-ordered set iteration that let one extra (read-only) validate call
+    # shift eased geometry, max_dev and the flipped-face count.
+    # Post-fix stable baseline (step 6, includes the remove of the extra
+    # validate at 5a): flipped=2, max_dev=0.1994mm, status=FAIL_INTEGRITY --
+    # identical with or without an extra read-only validate_retopo().
+    from cad_origami import flow_tools as ft
+
+    def _ease_rebuilt(mesh, reverse_order):
+        bm_g = bmesh.new()
+        n = len(mesh.vertices)
+        idx_order = list(range(n))
+        if reverse_order:
+            idx_order.reverse()
+        vmap = [None] * n
+        for i in idx_order:
+            vmap[i] = bm_g.verts.new(mesh.vertices[i].co)
+        # A fresh bmesh has no layers, so recreate the face-int patch layer and
+        # copy values from the source mesh's attribute by original face index.
+        lay = bm_g.faces.layers.int.new("cad_origami_patch_id")
+        patch_attr = mesh.attributes.get("cad_origami_patch_id")
+        assert patch_attr is not None, "patch id attribute missing on step-4 mesh"
+        poly_order = list(range(len(mesh.polygons)))
+        if reverse_order:
+            poly_order.reverse()
+        for pi in poly_order:
+            p = mesh.polygons[pi]
+            f = bm_g.faces.new([vmap[i] for i in p.vertices])
+            f[lay] = int(patch_attr.data[pi].value)
+        bm_g.verts.ensure_lookup_table()
+        bm_g.edges.ensure_lookup_table()
+        edges = [e for e in bm_g.edges if len(e.link_faces) == 2
+                 and int(e.link_faces[0][lay]) != int(e.link_faces[1][lay])]
+        assert edges, "no patch-transition edges found on the step-4 mesh"
+        chains = ft.collect_ordered_edge_chains(bm_g, edges)
+        # Canonical per-chain signature: order of chains and traversal
+        # direction must not matter, only which vertices form a chain.
+        sig = sorted(
+            tuple(sorted(tuple(round(c, 6) for c in v.co) for v in verts))
+            for verts, _closed in chains
+        )
+        moved = ft.ease_edge_chains(
+            bm_g, edges, strength=0.5, tension=0.0, curvature_blend=0.5,
+            iterations=2, preserve_boundaries=True, snap_strength=0.0,
+        )
+        coords = [tuple(round(c, 9) for c in vmap[i].co) for i in range(n)]
+        bm_g.free()
+        return sig, moved, coords
+
+    sig_a, moved_a, coords_a = _ease_rebuilt(retopo_obj.data, False)
+    sig_b, moved_b, coords_b = _ease_rebuilt(retopo_obj.data, True)
+    assert moved_a > 0, "determinism probe eased no vertices"
+    assert sig_a == sig_b, (
+        "ease_edge_chains chain decomposition depends on bmesh creation order: "
+        f"{len(sig_a)} chains vs {len(sig_b)} chains"
+    )
+    drift = max(
+        abs(coords_a[i][k] - coords_b[i][k])
+        for i in range(len(coords_a)) for k in range(3)
+    )
+    assert drift <= 1e-6, (
+        f"ease_edge_chains depends on bmesh creation/allocation order: "
+        f"max coord drift {drift:.3e} between identical meshes"
+    )
+    print(f"[PASS] 4c. Edge-chain easing is allocation-order independent (drift {drift:.1e}, {moved_a} verts moved)")
+
     # 5. Face gizmo controls: Quad Density, Relieve Edges, N-Gon Relief, Lock/Match
     # Select a CAD face
     target = planar[0]
@@ -221,7 +290,6 @@ def run_all():
             if counts_after.get(pid, 0) != n}
     assert not lost, f"scoped remesh altered out-of-scope patch faces (pid: before->after) {lost}"
     assert counts_after.get(target_pid, 0) > 0, "scoped remesh deleted in-scope faces without regenerating"
-    bpy.ops.cad_origami.validate_retopo()
     assert props.stat_non_manifold == 0, f"scoped remesh left non-manifold edges: {props.stat_non_manifold}"
     print(f"[PASS] 5a. Additive scoped remesh: {len(non_target_before)} out-of-scope patches preserved, target regenerated")
 

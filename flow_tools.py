@@ -505,19 +505,54 @@ def redirect_pole_flow(
 
 def collect_ordered_edge_chains(bm, edges):
     """Groups `edges` into ordered vertex chains `[[v0, v1, ..., vk], ...]`, plus closed-loop flags."""
-    edge_set = {e for e in edges if e.is_valid}
+    def _edge_key(e):
+        """Canonical, geometry-only sort key (independent of allocation order).
+
+        `edges` arrives in selection order, and selection order is not a
+        stable property: BMesh element hashes are `id()`-based, so a set of
+        edges iterates in memory-address order. Sorting on quantized geometry
+        makes chain construction -- and, at branch vertices, chain
+        decomposition -- reproducible regardless of how the bmesh was
+        allocated. Quantization is 1e-6 local units so float-path jitter on
+        another machine cannot reorder near-identical edges.
+        """
+        ca = e.verts[0].co
+        cb = e.verts[1].co
+        ka = (round(ca.x, 6), round(ca.y, 6), round(ca.z, 6))
+        kb = (round(cb.x, 6), round(cb.y, 6), round(cb.z, 6))
+        if kb < ka:
+            ka, kb = kb, ka
+        mid = ca.lerp(cb, 0.5)
+        return (
+            round(mid.x, 6), round(mid.y, 6), round(mid.z, 6),
+            round(e.calc_length(), 9),
+            ka[0], ka[1], ka[2], kb[0], kb[1], kb[2],
+        )
+
+    def _vert_key(v):
+        """Canonical vertex key. `adj` is a dict keyed by BMVert, and its
+        insertion order comes from raw `e.verts[0]`/`e.verts[1]` orientation,
+        which flips with face creation order -- so `endpoints` and the
+        traversal start order would still be allocation-dependent even after
+        the edge sort. Sorting the start vertices by geometry closes that."""
+        return (v.co.x, v.co.y, v.co.z)
+
+    edge_list = sorted((e for e in edges if e.is_valid), key=_edge_key)
     visited = set()
     chains = []
 
-    # Build vertex adjacency limited to `edge_set`
+    # Build vertex adjacency limited to `edge_list`
     adj = {}
-    for e in edge_set:
+    for e in edge_list:
         adj.setdefault(e.verts[0], []).append(e)
         adj.setdefault(e.verts[1], []).append(e)
 
-    # Start from degree-1 endpoints first, then closed loops
+    # Start from degree-1 endpoints first, then closed loops. Both groups are
+    # sorted by geometry so the start order never depends on insertion order.
     endpoints = [v for v, es in adj.items() if len(es) == 1]
-    ordered_starts = endpoints + [v for v in adj.keys() if v not in endpoints]
+    ordered_starts = sorted(endpoints, key=_vert_key) + sorted(
+        (v for v in adj.keys() if v not in endpoints), key=_vert_key
+    )
 
     for start_v in ordered_starts:
         for start_e in adj.get(start_v, []):
