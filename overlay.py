@@ -4,6 +4,8 @@ GPU Viewport Overlay for CADOrigami.
 Draws authoritative CAD B-Rep reference (tessellated triangles/edge polylines)
 and live retopo diagnostics. No bgl; uses gpu/gpu_extras only.
 """
+import json
+
 import bpy
 import bmesh
 import gpu
@@ -138,6 +140,22 @@ def set_region_preview(build, props, hover=None):
             hud.append("hover: +%d edge(s) -> %s" % (len(new_ids), hover.status))
     if shown.seam_used:
         hud.append("Seam-class boundary: resolution will use projected layout")
+    # Interior region: the loop is not the face's imported boundary, so what
+    # gets built is only the enclosed area and the rest of the face stays
+    # unbuilt. Name it before the user builds, not after.
+    if shown.status == 'READY' and int(shown.owner_patch_id) >= 0:
+        owner_item = next(
+            (p for p in props.patches
+             if p.patch_type != 'CURVE'
+             and int(p.patch_id) == int(shown.owner_patch_id)), None)
+        if owner_item is not None:
+            try:
+                boundary = set(int(e) for e in json.loads(owner_item.edge_ids or "[]"))
+            except Exception:
+                boundary = set()
+            loop = set(int(e) for e in shown.edge_ids)
+            if loop and boundary and loop != boundary:
+                hud.append("interior: face boundary retained, not built")
     set_tool_preview(lines=lines, tris=tris, points=points, hud_lines=hud)
 
 

@@ -98,8 +98,8 @@ def _tag_redraw():
 
 
 def _clear_region_state(props):
-    """Drops the committed region ghost (the face's `edge_ids` are left alone)."""
-    props.region_edge_ids = "[]"
+    """Drops the active selection ghost (per-face region overrides are kept)."""
+    props.selection_edge_ids = "[]"
     props.region_status = ""
     props.region_reason = ""
     props.region_owner_patch_id = -1
@@ -180,7 +180,7 @@ def grow_region_hover(props, edge_id, committed=(), remove=False):
 
 def _write_region_state(props, build):
     """Mirrors a RegionBuild into the scene so the overlay/panel can read it."""
-    props.region_edge_ids = json.dumps([int(e) for e in build.edge_ids])
+    props.selection_edge_ids = json.dumps([int(e) for e in build.edge_ids])
     props.region_status = build.status
     props.region_reason = build.reason
     props.region_owner_patch_id = int(build.owner_patch_id)
@@ -207,10 +207,12 @@ def apply_region_click(props, chain, committed, remove=False):
 
 
 def _commit_region_to_face(props, build):
-    """Writes a READY region's loop onto its owner face row.
+    """Writes a READY region's loop to its owner face's region override.
 
-    The remesh dispatch consumes the *face's* `edge_ids` (the region build is
-    never read by the builder), so a region is only real once it lands there.
+    The dispatch reads the face's `region_edge_ids` first and falls back to
+    `edge_ids`, so a region is only real once it lands on the override. Writing
+    the override (not `edge_ids`) is what lets an interior loop build without
+    destroying the imported boundary that display/isolation/adjacency use.
     The owner face is also made active/selected: an edge pick sets
     `selected_cad_face_id = -1`, and `Remesh Selected` needs the face.
     """
@@ -222,7 +224,7 @@ def _commit_region_to_face(props, build):
         if item.patch_type == 'CURVE':
             continue
         if int(item.patch_id) == owner:
-            item.edge_ids = loop
+            item.region_edge_ids = loop
             item.selected = True
             props.active_patch_index = i
         else:
@@ -331,8 +333,8 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
         """Grows the chain under the cursor and previews the next commit.
 
         Hover is preview-only: it writes operator-local state and returns the
-        build a click would produce. Nothing here touches `region_*` or the
-        face rows, so moving the mouse can never change what a click selects.
+        build a click would produce. Nothing here touches the selection state
+        or the face rows, so moving the mouse can never change a click.
         """
         chain, build = grow_region_hover(
             context.scene.cad_origami, edge_id,
@@ -385,16 +387,24 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
         return True
 
     def _restore_face_edge_ids(self, props):
-        """Esc cancels the session: put every face's pre-modal edge loop back."""
-        saved = getattr(self, '_saved_edge_ids', None)
-        if not saved:
-            return
+        """Esc cancels the session: restore each face's pre-modal build loop.
+
+        M2c commits write the per-face `region_edge_ids` override, so that is
+        what has to be put back. `edge_ids` is restored too for modal sessions
+        opened against a pre-M2c scene state; a commit no longer writes it.
+        """
+        saved_edges = getattr(self, '_saved_edge_ids', None) or {}
+        saved_regions = getattr(self, '_saved_region_ids', None) or {}
         for item in props.patches:
             if item.patch_type == 'CURVE':
                 continue
-            prev = saved.get(int(item.patch_id))
-            if prev is not None:
-                item.edge_ids = prev
+            pid = int(item.patch_id)
+            prev_edges = saved_edges.get(pid)
+            if prev_edges is not None:
+                item.edge_ids = prev_edges
+            prev_region = saved_regions.get(pid)
+            if prev_region is not None:
+                item.region_edge_ids = prev_region
 
     def _apply_hit(self, context, hit):
         props = context.scene.cad_origami
@@ -480,6 +490,10 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
         self._committed_ids = []
         self._saved_edge_ids = {
             int(p.patch_id): p.edge_ids for p in props.patches
+            if p.patch_type != 'CURVE'
+        }
+        self._saved_region_ids = {
+            int(p.patch_id): p.region_edge_ids for p in props.patches
             if p.patch_type != 'CURVE'
         }
         self._click_at(context, event)
