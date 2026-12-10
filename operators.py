@@ -290,7 +290,7 @@ class CADORIGAMI_OT_apply_face_density(bpy.types.Operator):
         except Exception as exc:
             self.report({'ERROR'}, f"Face density remesh failed: {exc}")
             return {'CANCELLED'}
-        _sync_stats(context, res)
+        _sync_stats(context, props.retopo_object)
         overlay.invalidate_cache(); _tag_redraw()
         self.report({'INFO'}, f"Applied Quad Density {density} to selected face (Match Neighbor Density={'ON' if props.match_neighbor_density else 'OFF'}).")
         return {'FINISHED'}

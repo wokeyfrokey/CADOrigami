@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "cad_origami"
-version = "1.0.0"
+version = "1.1.0"
 name = "CADOrigami"
 tagline = "STEP CAD reference hard-surface retopology suite"
 maintainer = "CADOrigami Contributors"
@@ -23,6 +23,7 @@ files = "Import .STEP CAD files and export validation CSV reports"
 paths_exclude_pattern = [
   "__pycache__/",
   "/.git/",
+  "/.serena/",
   "/*.zip",
   "/build.bat",
   "/*.blend",
