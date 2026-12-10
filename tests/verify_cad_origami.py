@@ -250,6 +250,96 @@ def run_all():
     )
     print(f"[PASS] 4c. Edge-chain easing is allocation-order independent (drift {drift:.1e}, {moved_a} verts moved)")
 
+    # 4d. Adversarial Gap B: a sibling that appends a face and then raises must
+    # be rolled back, so the FAILED patch leaves no geometry, and the other
+    # patches must be unaffected. Against pre-M0 remesher.py this fails: the
+    # dispatch loop has no per-patch exception boundary, so the injected
+    # RuntimeError escapes the operator and the failed patch keeps geometry.
+    from cad_origami import remesher as rm
+
+    def _count_by_patch(mesh):
+        bmc = bmesh.new()
+        bmc.from_mesh(mesh)
+        layc = bmc.faces.layers.int.get("cad_origami_patch_id")
+        counts = {}
+        for fc in bmc.faces:
+            pid = int(fc[layc]) if layc is not None else -1
+            counts[pid] = counts.get(pid, 0) + 1
+        bmc.free()
+        return counts
+
+    before = _count_by_patch(retopo_obj.data)
+    target_fail = max(pid for pid in before if pid >= 0)
+
+    orig_planar = rm._remesh_planar_patch
+    orig_coons = rm._remesh_4edge_coons_patch
+    orig_nurbs = rm._remesh_nurbs_uv_grid
+    fired = {"n": 0}
+
+    def _skip_target(fn):
+        def wrapper(bm, patch_item, *args, **kwargs):
+            if int(patch_item.patch_id) == target_fail:
+                return 0
+            return fn(bm, patch_item, *args, **kwargs)
+        return wrapper
+
+    def _boom_nurbs(bm, patch_item, *args, **kwargs):
+        if int(patch_item.patch_id) == target_fail and fired["n"] == 0:
+            fired["n"] = 1
+            lay = bm.faces.layers.int.get("cad_origami_patch_id")
+            tri = [
+                bm.verts.new((0.0, 0.0, 0.0)),
+                bm.verts.new((1.0, 0.0, 0.0)),
+                bm.verts.new((0.0, 1.0, 0.0)),
+            ]
+            fc = bm.faces.new(tri)
+            if lay is not None:
+                fc[lay] = target_fail
+            raise RuntimeError("injected mid-generation failure")
+        return orig_nurbs(bm, patch_item, *args, **kwargs)
+
+    rm._remesh_planar_patch = _skip_target(orig_planar)
+    rm._remesh_4edge_coons_patch = _skip_target(orig_coons)
+    rm._remesh_nurbs_uv_grid = _boom_nurbs
+    raised = None
+    try:
+        try:
+            res = bpy.ops.cad_origami.remesh_patches(scope='ALL_VISIBLE')
+            assert res == {'FINISHED'}, res
+        except RuntimeError as exc:
+            raised = exc
+    finally:
+        rm._remesh_planar_patch = orig_planar
+        rm._remesh_4edge_coons_patch = orig_coons
+        rm._remesh_nurbs_uv_grid = orig_nurbs
+
+    assert fired["n"] == 1, "adversarial injection never reached the target patch"
+    after = _count_by_patch(props.retopo_object.data)
+    assert after.get(target_fail, 0) == 0, (
+        f"FAILED patch {target_fail} kept {after.get(target_fail, 0)} faces after "
+        f"a mid-generation raise (operator exception: {raised!r})"
+    )
+    assert raised is None, (
+        f"remesh_patches propagated a per-patch failure instead of containing it: {raised!r}"
+    )
+    failed_item = next(p for p in props.patches if int(p.patch_id) == target_fail)
+    assert failed_item.resolve_status == 'FAILED', (
+        f"failed patch status is {failed_item.resolve_status!r}, expected 'FAILED'"
+    )
+    for pid, n in before.items():
+        if pid == target_fail:
+            continue
+        assert after.get(pid, 0) == n, (
+            f"patch {pid} changed by the injected failure: {n} -> {after.get(pid, 0)}"
+        )
+
+    # Restore a full mesh so later steps see every patch regenerated.
+    res = bpy.ops.cad_origami.remesh_patches(scope='ALL_VISIBLE')
+    assert res == {'FINISHED'}, res
+    restored = _count_by_patch(props.retopo_object.data)
+    assert restored.get(target_fail, 0) > 0, "restore remesh did not regenerate the failed patch"
+    print(f"[PASS] 4d. Mid-generation failure contained (patch {target_fail}: 0 faces, status FAILED)")
+
     # 5. Face gizmo controls: Quad Density, Relieve Edges, N-Gon Relief, Lock/Match
     # Select a CAD face
     target = planar[0]
