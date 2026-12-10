@@ -1276,6 +1276,26 @@ def run_all():
     print(f"[PASS] 8c. M2b acceptance: R=20 cap -> COONS/OK, {cap_quads} quads, "
           f"radial err max {max(cap_radial):.4f}mm <= 0.05mm")
 
+    # 8c2. Both caps must build. The -y cap's chain is wound the other way, so
+    # its Coons grid is uniformly inverted against that face's normal -- a valid
+    # traversal, not a fold. The guard must judge cells against the grid's own
+    # dominant orientation: measured 144/144 opposed on the -y cap, while the
+    # face builds correctly (that is what a naive absolute test rejected).
+    props.retopo_object.data.clear_geometry()
+    for item in props.patches:
+        if item.patch_type != 'CURVE':
+            item.selected = False
+    res_all = bpy.ops.cad_origami.remesh_patches(scope='ALL_VISIBLE')
+    assert res_all == {'FINISHED'}, res_all
+    sphere_rows = [p for p in props.patches
+                   if p.patch_type == 'CURVED_FACE' and p.surface_type == 'Sphere']
+    assert len(sphere_rows) == 2, len(sphere_rows)
+    for row in sphere_rows:
+        assert (row.resolve_status, row.resolve_strategy) == ('OK', 'COONS'), (
+            int(row.patch_id), row.resolve_status, row.resolve_strategy,
+            row.resolve_reason)
+    print("[PASS] 8c2. M2b both caps build COONS/OK: an inverted grid is not a fold")
+
     # 8d. M2b accumulate-on-click: every cap arc is a G0 corner break, so a
     # hover chain is exactly one edge; four clicks are the only way to close
     # the loop. Hover must write no scene state (preview only).
