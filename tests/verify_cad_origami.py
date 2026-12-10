@@ -77,6 +77,28 @@ def _build_test_step_file(step_path):
     assert status == IFSelect_RetDone, f"STEPControl_Writer failed: {status}"
 
 
+def _build_test_step_file_with_hole(step_path):
+    """Writes a box with a through-cylinder, so the top/bottom faces have a hole."""
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut
+    from OCP.gp import gp_Ax2, gp_Pnt, gp_Dir
+    from OCP.STEPControl import STEPControl_Writer, STEPControl_AsIs
+    from OCP.IFSelect import IFSelect_RetDone
+
+    box = BRepPrimAPI_MakeBox(40.0, 25.0, 15.0).Shape()
+    axis = gp_Ax2(gp_Pnt(20.0, 12.5, -1.0), gp_Dir(0.0, 0.0, 1.0))
+    cyl = BRepPrimAPI_MakeCylinder(axis, 5.0, 17.0).Shape()
+    cut = BRepAlgoAPI_Cut(box, cyl)
+    cut.Build()
+    assert cut.IsDone(), "BRepAlgoAPI_Cut failed"
+    solid = cut.Shape()
+
+    writer = STEPControl_Writer()
+    writer.Transfer(solid, STEPControl_AsIs)
+    status = writer.Write(step_path)
+    assert status == IFSelect_RetDone, f"STEPControl_Writer failed: {status}"
+
+
 def run_all():
     _load_bundled_wheels()
     pkg = _load_cad_origami_package()
@@ -613,6 +635,161 @@ def run_all():
     bm_h.free()
     print("[PASS] 4i. Hole-fill regression: planner failure propagates, no fallback face")
 
+    # 4j. Seam finish-on-anchor. Two analytic planes (z=0, x=0) share a vertex
+    # that starts off both. The old `acc / hits` average leaves it between the
+    # two trimmed extensions (0.1 off each plane); the fix must land it on the
+    # anchor patch within the seam tolerance.
+    from mathutils import Matrix
+
+    class _FakeTwoPlaneCache:
+        def project_point(self, co, patch_id=None, max_dist=1e9):
+            co = Vector(co)
+            if patch_id == 0:
+                return Vector((co.x, co.y, 0.0)), Vector((0.0, 0.0, 1.0)), abs(co.z), 0
+            if patch_id == 1:
+                return Vector((0.0, co.y, co.z)), Vector((1.0, 0.0, 0.0)), abs(co.x), 1
+            if patch_id is None:
+                d0, d1 = abs(co.z), abs(co.x)
+                return self.project_point(co, 0 if d0 <= d1 else 1)
+            return None
+
+        def sample_patch_surface(self, patch_id, co, strength=1.0):
+            res = self.project_point(co, patch_id)
+            if res is None:
+                return Vector(co), Vector((0.0, 0.0, 1.0)), 0.0
+            snapped, norm, dist, _ = res
+            return Vector(co).lerp(snapped, strength), norm, dist
+
+    bm_seam = bmesh.new()
+    lay_seam = bm_seam.faces.layers.int.new("cad_origami_patch_id")
+    s_a0 = bm_seam.verts.new((0.0, 0.0, 0.0))
+    s_a1 = bm_seam.verts.new((1.0, 0.0, 0.0))
+    s_a2 = bm_seam.verts.new((1.0, 1.0, 0.0))
+    s_a3 = bm_seam.verts.new((0.0, 1.0, 0.0))
+    sf0 = bm_seam.faces.new((s_a0, s_a1, s_a2, s_a3))
+    sf0[lay_seam] = 0
+    s_b2 = bm_seam.verts.new((0.0, 0.0, 1.0))
+    s_b3 = bm_seam.verts.new((0.0, 1.0, 1.0))
+    sf1 = bm_seam.faces.new((s_a0, s_b2, s_b3, s_a3))
+    sf1[lay_seam] = 1
+    # The shared seam vertex starts a hair off both planes (within the seam
+    # construction tolerance, which is where finish-on-anchor applies).
+    _seam_off = 0.6 * ft.SEAM_SNAP_TOL_MM * props.scale_factor
+    s_a0.co = Vector((_seam_off, 0.5, _seam_off))
+    seam_cache = _FakeTwoPlaneCache()
+    ft._snap_vertex(
+        s_a0, Matrix.Identity(4), Matrix.Identity(4), seam_cache, lay_seam, 1.0
+    )
+    on_plane = min(abs(s_a0.co.x), abs(s_a0.co.z))
+    assert on_plane < 1e-9, (
+        f"seam vertex is {on_plane:.3e} off both incident planes; it was averaged, "
+        f"not finished on an anchor ({tuple(round(c, 8) for c in s_a0.co)})"
+    )
+    bm_seam.free()
+
+    # Constant ordering: at factory defaults the seam construction tolerance
+    # must be smaller than the validation reporting band, or resolve_score
+    # would start reporting the seam fix as a regression. This is a design
+    # assertion about defaults, not a live value (users may tighten validation).
+    dev_default = props.bl_rna.properties['validation_dev_tol_mm'].default
+    assert ft.SEAM_SNAP_TOL_MM < dev_default, (
+        f"SEAM_SNAP_TOL_MM ({ft.SEAM_SNAP_TOL_MM}) must stay below the default "
+        f"validation_dev_tol_mm ({dev_default})"
+    )
+    print(f"[PASS] 4j. Seam finish-on-anchor (on-plane error {on_plane:.1e}, "
+          f"seam tol {ft.SEAM_SNAP_TOL_MM}mm < dev tol {dev_default}mm)")
+
+    # 4k. Dispatch truth table: a UV fallback is only safe when the planar
+    # patch is a single closed chain (no hole, no open boundary).
+    ch_closed = [([Vector((0, 0, 0)), Vector((1, 0, 0)), Vector((1, 1, 0)),
+                   Vector((0, 0, 0))], False)]
+    ch_open = [([Vector((0, 0, 0)), Vector((1, 0, 0)), Vector((1, 1, 0))], False)]
+    assert rm._chain_is_closed(ch_closed) and not rm._chain_is_closed(ch_open)
+    assert rm._patch_rejects_fallback([ch_closed], 'PLANAR_FACE') is False
+    assert rm._patch_rejects_fallback([ch_closed, ch_closed], 'PLANAR_FACE') is True
+    assert rm._patch_rejects_fallback([ch_open], 'PLANAR_FACE') is True
+    assert rm._patch_rejects_fallback([ch_open], 'CURVED_FACE') is False
+
+    outer_loop = [([Vector((0, 0, 0)), Vector((2, 0, 0)), Vector((2, 2, 0)),
+                    Vector((0, 2, 0)), Vector((0, 0, 0))], False)]
+    inner_ok_loop = [([Vector((0.5, 0.5, 0)), Vector((1.5, 0.5, 0)),
+                       Vector((1.5, 1.5, 0)), Vector((0.5, 1.5, 0)),
+                       Vector((0.5, 0.5, 0))], False)]
+    inner_out_loop = [([Vector((3, 3, 0)), Vector((4, 3, 0)), Vector((4, 4, 0)),
+                        Vector((3, 3, 0))], False)]
+    assert rm._planar_topology_rejection([outer_loop, inner_ok_loop], hole_item) is None
+    rej_out = rm._planar_topology_rejection([outer_loop, inner_out_loop], hole_item)
+    assert rej_out is not None and "outside" in rej_out, rej_out
+    rej_open = rm._planar_topology_rejection([ch_open], hole_item)
+    assert rej_open is not None and "open" in rej_open, rej_open
+    print("[PASS] 4k. Dispatch truth table: fallback eligibility + containment rejection")
+
+    # 4m. Planner-raise integration (hole-free): the planar primary raises, the
+    # UV grid rescues it, and the row surfaces FALLBACK with the cause.
+    target_planar_pid = planar_pid
+    orig_planar_m = rm._remesh_planar_patch
+    fired_m = {"n": 0}
+
+    def _boom_planar(bm, patch_item, *args, **kwargs):
+        if int(patch_item.patch_id) == target_planar_pid and fired_m["n"] == 0:
+            fired_m["n"] = 1
+            raise RuntimeError("injected planar planner failure")
+        return orig_planar_m(bm, patch_item, *args, **kwargs)
+
+    rm._remesh_planar_patch = _boom_planar
+    try:
+        props.retopo_object.data.clear_geometry()
+        api_m = rm.remesh_patches(bpy.context, props, scope='ALL_VISIBLE')
+    finally:
+        rm._remesh_planar_patch = orig_planar_m
+    assert fired_m["n"] == 1, "planner-raise injection never reached the planar route"
+    diag_m = api_m["patch_diags"][target_planar_pid]
+    assert diag_m["status"] == 'FALLBACK', (
+        f"hole-free planner raise resolved as {diag_m['status']!r}, expected FALLBACK"
+    )
+    assert diag_m["strategy"] == 'NURBS_UV'
+    assert diag_m["faces_created"] > 0
+    assert "injected planar planner failure" in diag_m["reason"], diag_m["reason"]
+    print(f"[PASS] 4m. Hole-free planner raise -> FALLBACK (patch {target_planar_pid}, "
+          f"{diag_m['faces_created']} UV faces, cause recorded)")
+
+    # 4n. Conjunction gate: an unbuilt patch plus an open boundary is
+    # FAIL_INCOMPLETE. Delete one patch's faces and mark its row unbuilt, then
+    # validate. The same open boundary alone (unbuilt_patches == 0) is not
+    # enough -- that is the intentional-open-surface workflow.
+    from cad_origami import validation as val_mod
+
+    props.retopo_object.data.clear_geometry()
+    rm.remesh_patches(bpy.context, props, scope='ALL_VISIBLE')
+    gate_item = next(p for p in props.patches if int(p.patch_id) == target_planar_pid)
+    gate_saved_status = gate_item.resolve_status
+    bm_gate = bmesh.new()
+    bm_gate.from_mesh(props.retopo_object.data)
+    lay_gate = bm_gate.faces.layers.int.get("cad_origami_patch_id")
+    doomed = [f for f in bm_gate.faces if int(f[lay_gate]) == target_planar_pid]
+    assert doomed, "gate probe found no faces to delete for the target patch"
+    bmesh.ops.delete(bm_gate, geom=doomed, context='FACES')
+    bm_gate.to_mesh(props.retopo_object.data)
+    bm_gate.free()
+    props.retopo_object.data.update()
+    gate_item.resolve_status = 'FAILED'
+    rep_gate = val_mod.validate_retopo_mesh(bpy.context, props.retopo_object, props)
+    assert rep_gate.unbuilt_patches >= 1, rep_gate.unbuilt_patches
+    assert rep_gate.open_edges > 0, rep_gate.open_edges
+    assert rep_gate.status == 'FAIL_INCOMPLETE', (
+        f"unbuilt patch + open boundary reported {rep_gate.status!r}, "
+        f"expected FAIL_INCOMPLETE"
+    )
+    # Open boundary alone, no unbuilt patch: the conjunction must not fire.
+    gate_item.resolve_status = gate_saved_status
+    rep_open = val_mod.validate_retopo_mesh(bpy.context, props.retopo_object, props)
+    assert rep_open.unbuilt_patches == 0
+    assert rep_open.status != 'FAIL_INCOMPLETE', (
+        "open boundary alone must not be FAIL_INCOMPLETE (intentional surface workflow)"
+    )
+    print(f"[PASS] 4n. Conjunction gate: unbuilt+open -> FAIL_INCOMPLETE; "
+          f"open alone -> {rep_open.status}")
+
     # Restore the post-4d mesh so steps 5/5a/6 keep their pre-M0 baseline.
     stale_mesh = props.retopo_object.data
     props.retopo_object.data = mesh_snapshot
@@ -699,14 +876,163 @@ def run_all():
     assert props.stat_max_dev_mm < 1.0, f"Deviation too high after snap: {props.stat_max_dev_mm}"
     print(f"[PASS] 6. Edge easing & CAD snap: status={props.stat_status}, max_dev={props.stat_max_dev_mm:.4f}mm, nonmanifold={props.stat_non_manifold}, flipped={props.stat_flipped_normals}")
 
-    # 7. Validation CSV Export & clean unregister
+    # 6b. Transform contract: remesh stays placement-stable and the normal /
+    # deviation measurements convert local -> world. Compare an identity run to
+    # a transformed run: the object matrix must survive remesh (no bake), and
+    # the world-space normal agreement must match. Rotate about X (a Z rotation
+    # leaves +Z normals unchanged and would make the test falsely green).
+    import math as _math
+    from mathutils import Matrix as _Matrix
+    from cad_origami import rf_core as _rfc
+
+    saved_mw = props.retopo_object.matrix_world.copy()
+    # Warm-up run: additive remesh from a cleared mesh can differ from the very
+    # first run after Clear Geometry (persistent attributes), so take the
+    # identity baseline from a second run, matching the transformed run's
+    # starting conditions.
+    props.retopo_object.data.clear_geometry()
+    rm.remesh_patches(bpy.context, props, scope='ALL_VISIBLE')
+    props.retopo_object.data.clear_geometry()
+    rm.remesh_patches(bpy.context, props, scope='ALL_VISIBLE')
+    bpy.ops.cad_origami.validate_retopo()
+    base_flipped = props.stat_flipped_normals
+    base_faces = len(props.retopo_object.data.polygons)
+
+    wanted_mw = (
+        _Matrix.Translation((5.0, -3.0, 2.0))
+        @ _Matrix.Rotation(_math.radians(90.0), 4, 'X')
+        @ _Matrix.Diagonal((1.2, 0.8, 1.0, 1.0))
+    )
+    props.retopo_object.matrix_world = wanted_mw
+    props.retopo_object.data.clear_geometry()
+    rm.remesh_patches(bpy.context, props, scope='ALL_VISIBLE')
+    mw_diff = max(
+        abs(props.retopo_object.matrix_world[i][j] - wanted_mw[i][j])
+        for i in range(4) for j in range(4)
+    )
+    assert mw_diff < 1e-5, (
+        f"remesh changed the object transform (max element diff {mw_diff:.3e}); "
+        f"mesh data must stay CAD-space with the transform as an offset"
+    )
+    bpy.ops.cad_origami.validate_retopo()
+    moved_flipped = props.stat_flipped_normals
+    moved_faces = len(props.retopo_object.data.polygons)
+    assert moved_faces == base_faces, f"face count changed under transform: {base_faces} -> {moved_faces}"
+    assert moved_flipped == base_flipped, (
+        f"flipped-normal count changed under transform: {base_flipped} -> {moved_flipped}"
+    )
+
+    # Direct check: every face's world normal agrees with its CAD surface.
+    mw_t = props.retopo_object.matrix_world
+    nmat_t = mw_t.inverted_safe().transposed().to_3x3()
+    cache_t = _rfc.PatchTargetCache()
+    cache_t.build_from_scene(bpy.context, visible_only=False)
+    bm_t = bmesh.new()
+    bm_t.from_mesh(props.retopo_object.data)
+    lay_t = bm_t.faces.layers.int.get("cad_origami_patch_id")
+    disagree = 0
+    for f in bm_t.faces:
+        pid = int(f[lay_t]) if lay_t is not None else -1
+        res_t = cache_t.project_point(mw_t @ f.calc_center_median(), patch_id=pid)
+        if res_t is not None:
+            if (nmat_t @ f.normal).normalized().dot(res_t[1]) < 0.0:
+                disagree += 1
+    bm_t.free()
+    assert disagree == 0, f"{disagree} faces disagree with their CAD normal in world space"
+
+    props.retopo_object.matrix_world = saved_mw
+    props.retopo_object.data.clear_geometry()
+    rm.remesh_patches(bpy.context, props, scope='ALL_VISIBLE')
+    print(f"[PASS] 6b. Transform contract: matrix preserved, flipped {base_flipped}->{moved_flipped}, "
+          f"world normals agree")
+
+    # 7. Validation CSV Export.
     csv_path = os.path.join(TEMP_DIR, "validation.csv")
     res = bpy.ops.cad_origami.export_validation_csv(filepath=csv_path)
     assert res == {'FINISHED'} and os.path.isfile(csv_path)
+    print("[PASS] 7. Validation CSV exported")
 
+    # 8. Hole-bearing patch end-to-end. A box with a through-cylinder gives one
+    # planar patch two closed chains (outer + hole). The planar route must build
+    # it without covering the hole; if the planner raises, the dispatch must
+    # refuse the UV fallback (it would fill the hole), leaving the patch
+    # REJECTED and validation FAIL_INCOMPLETE.
+    from cad_origami import validation as _val
+
+    hole_path = os.path.join(TEMP_DIR, "holed_block.step")
+    _build_test_step_file_with_hole(hole_path)
+    props.retopo_object = None
+    res = bpy.ops.cad_origami.import_step(filepath=hole_path)
+    assert res == {'FINISHED'}, res
+    hole_planar = [p for p in props.patches if p.patch_type == 'PLANAR_FACE']
+    assert hole_planar, "hole STEP produced no planar faces"
+    hole_item_p = max(hole_planar, key=lambda p: len(json.loads(p.edge_ids)))
+    hole_pid = int(hole_item_p.patch_id)
+    res = bpy.ops.cad_origami.remesh_patches(scope='ALL_VISIBLE')
+    assert res == {'FINISHED'}, res
+    hole_row = next(p for p in props.patches if int(p.patch_id) == hole_pid)
+    assert hole_row.resolve_status == 'OK', (
+        f"holed planar patch resolved as {hole_row.resolve_status!r}: {hole_row.resolve_reason!r}"
+    )
+
+    bm_hole = bmesh.new()
+    bm_hole.from_mesh(props.retopo_object.data)
+    lay_hole = bm_hole.faces.layers.int.get("cad_origami_patch_id")
+    # Hole axis is at (20, 12.5) mm; radius 5 mm. Use 4 mm to stay clear of the
+    # boundary ring, which legitimately has faces near the rim.
+    filled = 0
+    for f in bm_hole.faces:
+        if lay_hole is None or int(f[lay_hole]) != hole_pid:
+            continue
+        c = f.calc_center_median()
+        if _math.hypot(c.x - 0.020, c.y - 0.0125) < 0.004:
+            filled += 1
+    bm_hole.free()
+    assert filled == 0, f"{filled} faces cover the 10 mm hole"
+
+    orig_hole_planar = rm._remesh_planar_patch
+    fired_hole = {"n": 0}
+
+    def _boom_hole(bm, patch_item, *args, **kwargs):
+        if int(patch_item.patch_id) == hole_pid and fired_hole["n"] == 0:
+            fired_hole["n"] = 1
+            raise RuntimeError("injected hole planner failure")
+        return orig_hole_planar(bm, patch_item, *args, **kwargs)
+
+    rm._remesh_planar_patch = _boom_hole
+    try:
+        props.retopo_object.data.clear_geometry()
+        api_hole = rm.remesh_patches(bpy.context, props, scope='ALL_VISIBLE')
+    finally:
+        rm._remesh_planar_patch = orig_hole_planar
+    assert fired_hole["n"] == 1, "hole injection never reached the planar route"
+    diag_hole = api_hole["patch_diags"][hole_pid]
+    assert diag_hole["status"] == 'REJECTED', (
+        f"holed patch planner raise resolved as {diag_hole['status']!r}, expected REJECTED"
+    )
+    assert "injected hole planner failure" in diag_hole["reason"], diag_hole["reason"]
+    rep_hole = _val.validate_retopo_mesh(bpy.context, props.retopo_object, props)
+    assert rep_hole.unbuilt_patches >= 1, rep_hole.unbuilt_patches
+    assert rep_hole.open_edges > 0, rep_hole.open_edges
+    assert rep_hole.status == 'FAIL_INCOMPLETE', (
+        f"holed patch failure reported {rep_hole.status!r}, expected FAIL_INCOMPLETE"
+    )
+
+    # Clean re-remesh: the hole patch builds, so the gate no longer fires.
+    props.retopo_object.data.clear_geometry()
+    rm.remesh_patches(bpy.context, props, scope='ALL_VISIBLE')
+    rep_hole_ok = _val.validate_retopo_mesh(bpy.context, props.retopo_object, props)
+    assert rep_hole_ok.unbuilt_patches == 0, rep_hole_ok.unbuilt_patches
+    assert rep_hole_ok.status != 'FAIL_INCOMPLETE', (
+        f"clean holed remesh still reported FAIL_INCOMPLETE; open={rep_hole_ok.open_edges}"
+    )
+    print(f"[PASS] 8. Holed patch: built without covering the hole, "
+          f"planner raise -> REJECTED + FAIL_INCOMPLETE, clean re-remesh -> {rep_hole_ok.status}")
+
+    # 9. Clean unregister.
     pkg.unregister()
     assert not hasattr(bpy.context.scene, "cad_origami"), "scene.cad_origami lingered after unregister"
-    print("[PASS] 7. Validation CSV exported & unregistered cleanly")
+    print("[PASS] 9. Unregistered cleanly")
     print("ALL CADORIGAMI VERIFICATION CHECKS PASSED!")
 
 
