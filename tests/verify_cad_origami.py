@@ -251,10 +251,16 @@ def run_all():
     print(f"[PASS] 4c. Edge-chain easing is allocation-order independent (drift {drift:.1e}, {moved_a} verts moved)")
 
     # 4d. Adversarial Gap B: a sibling that appends a face and then raises must
-    # be rolled back, so the FAILED patch leaves no geometry, and the other
-    # patches must be unaffected. Against pre-M0 remesher.py this fails: the
-    # dispatch loop has no per-patch exception boundary, so the injected
-    # RuntimeError escapes the operator and the failed patch keeps geometry.
+    # be rolled back, so the FAILED patch leaves no geometry, and the run is
+    # byte-for-byte the same as if the patch had produced nothing at all.
+    #
+    # Weld couples neighbouring patches, so "other patches unchanged vs a full
+    # successful run" is the wrong invariant -- a missing patch legitimately
+    # changes remove_doubles outcomes. The right baseline is a run where the
+    # target produces nothing (all three routes skip): the injected raise must
+    # be indistinguishable from that skip. Against pre-M0 remesher.py the
+    # injection escapes the operator entirely, so this fails at the operator
+    # call, and the failed patch keeps geometry.
     from cad_origami import remesher as rm
 
     def _count_by_patch(mesh):
@@ -298,47 +304,261 @@ def run_all():
             raise RuntimeError("injected mid-generation failure")
         return orig_nurbs(bm, patch_item, *args, **kwargs)
 
-    rm._remesh_planar_patch = _skip_target(orig_planar)
-    rm._remesh_4edge_coons_patch = _skip_target(orig_coons)
-    rm._remesh_nurbs_uv_grid = _boom_nurbs
-    raised = None
-    try:
+    def _run_with(planar, coons, nurbs):
+        rm._remesh_planar_patch = planar
+        rm._remesh_4edge_coons_patch = coons
+        rm._remesh_nurbs_uv_grid = nurbs
+        raised = None
         try:
-            res = bpy.ops.cad_origami.remesh_patches(scope='ALL_VISIBLE')
-            assert res == {'FINISHED'}, res
-        except RuntimeError as exc:
-            raised = exc
-    finally:
-        rm._remesh_planar_patch = orig_planar
-        rm._remesh_4edge_coons_patch = orig_coons
-        rm._remesh_nurbs_uv_grid = orig_nurbs
+            try:
+                res = bpy.ops.cad_origami.remesh_patches(scope='ALL_VISIBLE')
+                assert res == {'FINISHED'}, res
+            except RuntimeError as exc:
+                raised = exc
+        finally:
+            rm._remesh_planar_patch = orig_planar
+            rm._remesh_4edge_coons_patch = orig_coons
+            rm._remesh_nurbs_uv_grid = orig_nurbs
+        mesh = props.retopo_object.data
+        return raised, _count_by_patch(mesh), len(mesh.vertices)
+
+    # Baseline: the target patch produces nothing, no exception.
+    base_raised, base_counts, base_verts = _run_with(
+        _skip_target(orig_planar), _skip_target(orig_coons), _skip_target(orig_nurbs)
+    )
+    assert base_raised is None, f"skip baseline raised unexpectedly: {base_raised!r}"
+    assert base_counts.get(target_fail, 0) == 0, "skip baseline produced target geometry"
+
+    # Injection: same skip, but the NURBS route appends a face then raises.
+    raised, after, after_verts = _run_with(
+        _skip_target(orig_planar), _skip_target(orig_coons), _boom_nurbs
+    )
 
     assert fired["n"] == 1, "adversarial injection never reached the target patch"
-    after = _count_by_patch(props.retopo_object.data)
-    assert after.get(target_fail, 0) == 0, (
-        f"FAILED patch {target_fail} kept {after.get(target_fail, 0)} faces after "
-        f"a mid-generation raise (operator exception: {raised!r})"
-    )
     assert raised is None, (
         f"remesh_patches propagated a per-patch failure instead of containing it: {raised!r}"
+    )
+    assert after.get(target_fail, 0) == 0, (
+        f"FAILED patch {target_fail} kept {after.get(target_fail, 0)} faces after "
+        f"a mid-generation raise"
+    )
+    diff = {
+        pid: (base_counts.get(pid, 0), after.get(pid, 0))
+        for pid in set(base_counts) | set(after)
+        if base_counts.get(pid, 0) != after.get(pid, 0)
+    }
+    assert not diff, (
+        f"rollback did not restore the pre-sibling state; counts differ {diff}"
+    )
+    assert after_verts == base_verts, (
+        f"rollback left {after_verts - base_verts} extra verts behind"
     )
     failed_item = next(p for p in props.patches if int(p.patch_id) == target_fail)
     assert failed_item.resolve_status == 'FAILED', (
         f"failed patch status is {failed_item.resolve_status!r}, expected 'FAILED'"
     )
-    for pid, n in before.items():
-        if pid == target_fail:
-            continue
-        assert after.get(pid, 0) == n, (
-            f"patch {pid} changed by the injected failure: {n} -> {after.get(pid, 0)}"
-        )
+    assert failed_item.resolve_strategy == 'NONE'
+    assert "injected mid-generation failure" in failed_item.resolve_reason, (
+        f"failed patch reason lost the cause: {failed_item.resolve_reason!r}"
+    )
 
-    # Restore a full mesh so later steps see every patch regenerated.
+    # Restore a full mesh so later steps see every patch regenerated. Rebuild
+    # from empty: additive remeshes are history-dependent (they weld against
+    # surviving boundary verts), so the adversarial runs above would otherwise
+    # leave a different, arbitrary starting mesh for steps 5/6.
+    props.retopo_object.data.clear_geometry()
     res = bpy.ops.cad_origami.remesh_patches(scope='ALL_VISIBLE')
     assert res == {'FINISHED'}, res
     restored = _count_by_patch(props.retopo_object.data)
     assert restored.get(target_fail, 0) > 0, "restore remesh did not regenerate the failed patch"
-    print(f"[PASS] 4d. Mid-generation failure contained (patch {target_fail}: 0 faces, status FAILED)")
+    print(f"[PASS] 4d. Mid-generation failure contained (patch {target_fail}: 0 faces, "
+          f"FAILED, mesh identical to skip baseline)")
+
+    # Snapshot the healthy full mesh: 4f/4h rebuild from an empty mesh for a
+    # controlled comparison, and later steps (5, 5a, 6) must see the same
+    # starting state they saw before those tests existed.
+    mesh_snapshot = props.retopo_object.data.copy()
+
+    # 4e. Diag schema and the resolve_* write pass. The operator returns only
+    # FINISHED, so call the API directly to inspect the twelve-key diags, then
+    # assert the persisted patch rows match them.
+    import json
+    import subprocess
+    import shutil
+    from cad_origami import diagnostics as dg
+
+    api = rm.remesh_patches(bpy.context, props, scope='ALL_VISIBLE')
+    diags = api.get("patch_diags")
+    assert isinstance(diags, dict) and diags, "remesh_patches returned no patch_diags"
+    expected_keys = set(dg.SCHEMA_KEYS_V1)
+    assert len(dg.SCHEMA_KEYS_V1) == 12, "SCHEMA_KEYS_V1 must stay at twelve keys"
+    for pid, diag in diags.items():
+        assert set(diag) == expected_keys, (
+            f"patch {pid} diag keys drifted: extra={sorted(set(diag) - expected_keys)} "
+            f"missing={sorted(expected_keys - set(diag))}"
+        )
+        assert isinstance(pid, int) and isinstance(diag["patch_id"], int)
+        assert isinstance(diag["faces_created"], int) and diag["faces_created"] >= 0
+        assert isinstance(diag["ngons"], int) and diag["ngons"] >= 0
+        assert diag["status"] in dg.RESOLVE_STATUSES, diag["status"]
+        assert diag["strategy"] in dg.RESOLVE_STRATEGIES, diag["strategy"]
+        assert 0.0 <= float(diag["score"]) <= 1.0, diag["score"]
+        assert 0.0 <= float(diag["dev_score"]) <= 1.0
+        assert 0.0 <= float(diag["topology_score"]) <= 1.0
+        assert isinstance(diag["reason"], str)
+
+        item = next(p for p in props.patches if int(p.patch_id) == pid)
+        assert item.resolve_status == diag["status"], (
+            f"patch {pid} row status {item.resolve_status!r} != diag {diag['status']!r}"
+        )
+        assert item.resolve_strategy == diag["strategy"]
+        assert abs(float(item.resolve_score) - float(diag["score"])) < 1e-6
+        quality = json.loads(item.resolve_quality)
+        assert set(quality) == {
+            "dev_mm", "dev_score", "topology_score", "faces_created", "ngons", "score"
+        }, f"quality JSON schema drifted: {sorted(quality)}"
+        assert int(quality["faces_created"]) == int(diag["faces_created"])
+    assert any(d["strategy"] != 'NONE' for d in diags.values()), (
+        "no patch resolved to a strategy; the resolve write pass never ran with geometry"
+    )
+    print(f"[PASS] 4e. Diags: {len(diags)} patches, exactly 12 keys, rows match ("
+          f"OK={sum(1 for d in diags.values() if d['status'] == 'OK')}, "
+          f"FALLBACK={sum(1 for d in diags.values() if d['status'] == 'FALLBACK')}, "
+          f"FAILED={sum(1 for d in diags.values() if d['status'] == 'FAILED')})")
+
+    # 4f. Gap A: a malformed edge_ids list on one patch must not abort the run.
+    # Pre-M0 the pre-sample loop's int(eid) was outside every try, so this
+    # raised ValueError and killed the operator.
+    #
+    # A remesh is additive against the surviving boundary verts, so two
+    # consecutive runs are not a controlled comparison: each variant starts
+    # from an empty retopo mesh, which makes the only variable the edge_ids
+    # text. (Weld couples neighbours, so the exact-mesh comparison is against
+    # the empty-list baseline, not against the full pre-run mesh.)
+    others_before = {pid: n for pid, n in _count_by_patch(props.retopo_object.data).items()
+                     if pid != target_fail}
+    victim_pid = min(others_before)
+    victim = next(p for p in props.patches if int(p.patch_id) == victim_pid)
+    saved_eids = victim.edge_ids
+
+    def _remesh_capture(eids_text):
+        victim.edge_ids = eids_text
+        try:
+            props.retopo_object.data.clear_geometry()
+            api = rm.remesh_patches(bpy.context, props, scope='ALL_VISIBLE')
+        finally:
+            victim.edge_ids = saved_eids
+        mesh = props.retopo_object.data
+        vd = api["patch_diags"].get(victim_pid, {})
+        assert vd.get("strategy") != 'NONE', (
+            f"victim patch {victim_pid} generated nothing; scenario is not exercising Gap A"
+        )
+        return _count_by_patch(mesh), len(mesh.vertices)
+
+    base_counts_e, base_verts_e = _remesh_capture('[]')
+    bad_counts, bad_verts = _remesh_capture('["not-an-edge-id"]')
+    diff_e = {
+        pid: (base_counts_e.get(pid, 0), bad_counts.get(pid, 0))
+        for pid in set(base_counts_e) | set(bad_counts)
+        if base_counts_e.get(pid, 0) != bad_counts.get(pid, 0)
+    }
+    assert not diff_e, (
+        f"malformed edge_ids diverged from the empty-list baseline: {diff_e}"
+    )
+    assert bad_verts == base_verts_e, (
+        f"malformed edge_ids left {bad_verts - base_verts_e} extra verts"
+    )
+    assert sum(bad_counts.values()) > 0, "malformed edge_ids left the mesh empty"
+
+    props.retopo_object.data.clear_geometry()
+    res = bpy.ops.cad_origami.remesh_patches(scope='ALL_VISIBLE')
+    assert res == {'FINISHED'}, res
+    restored_ok = _count_by_patch(props.retopo_object.data)
+    assert restored_ok.get(victim_pid, 0) > 0, "restore remesh did not regenerate the victim patch"
+    print(f"[PASS] 4f. Malformed edge_ids contained (patch {victim_pid}: identical to empty-list baseline)")
+
+    # 4g. diagnostics.py must import without Blender. It is loaded by
+    # properties.py at addon registration and by this suite in isolation; a
+    # transitive `from . import <bpy module>` would break both. Probe the file
+    # directly from a bare CPython so the package __init__ (which imports bpy)
+    # is not executed.
+    bare_python = None
+    for cand in ("python", "python3", "py"):
+        bare_python = shutil.which(cand)
+        if bare_python:
+            break
+    assert bare_python, "no bare CPython found on PATH; standalone diagnostics import unverified"
+    diag_py = os.path.join(REPO_ROOT, "diagnostics.py")
+    probe = (
+        "import importlib.util, sys\n"
+        "spec = importlib.util.spec_from_file_location('diag_probe', r'%s')\n"
+        "m = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(m)\n"
+        "assert len(m.SCHEMA_KEYS_V1) == 12\n"
+        "assert 'bpy' not in sys.modules and 'bmesh' not in sys.modules\n"
+        "assert m.make_diag(patch_id=1, patch_type='PLANAR_FACE')['status'] == 'FAILED'\n"
+        "print('DIAG_STANDALONE_OK')\n" % diag_py
+    )
+    proc = subprocess.run([bare_python, "-c", probe], capture_output=True, text=True)
+    assert proc.returncode == 0 and "DIAG_STANDALONE_OK" in proc.stdout, (
+        f"diagnostics.py is not importable without bpy: {proc.stderr.strip() or proc.stdout.strip()}"
+    )
+    print("[PASS] 4g. diagnostics.py imports in bare CPython (no bpy/bmesh)")
+
+    # 4h. Zero-with-partial, the live Gap B shape: `_remesh_planar_patch` has
+    # its own `except Exception` that zeroes its count but leaves the faces it
+    # already appended. The route must report 0 after appending, be rolled
+    # back, fall back, and surface FALLBACK. Pre-M0 this was silent: the
+    # swallow lived inside the sibling, the NURBS fallback succeeded, and no
+    # record of the dead primary route survived.
+    planar_pid = next(
+        (pid for pid, d in diags.items() if d["strategy"] == 'PLANAR'), None
+    )
+    assert planar_pid is not None, "no planar-generated patch to exercise the partial-return path"
+    marker = (1.0, 0.0, 0.0)  # 1 m from CAD origin, far outside this 40mm part
+    orig_planar2 = rm._remesh_planar_patch
+    injected = {"n": 0}
+
+    def _partial_planar(bm, patch_item, *args, **kwargs):
+        if int(patch_item.patch_id) == planar_pid and injected["n"] == 0:
+            injected["n"] = 1
+            lay = bm.faces.layers.int.get("cad_origami_patch_id")
+            vs = [bm.verts.new(c) for c in ((0.0, 0.0, 0.0), marker, (0.0, 1.0, 0.0))]
+            fc = bm.faces.new(vs)
+            if lay is not None:
+                fc[lay] = planar_pid
+            return 0  # partial faces appended, count zeroed -- the live bug shape
+        return orig_planar2(bm, patch_item, *args, **kwargs)
+
+    rm._remesh_planar_patch = _partial_planar
+    try:
+        props.retopo_object.data.clear_geometry()
+        api2 = rm.remesh_patches(bpy.context, props, scope='ALL_VISIBLE')
+    finally:
+        rm._remesh_planar_patch = orig_planar2
+
+    assert injected["n"] == 1, "partial-return injection never reached the planar route"
+    d2 = api2["patch_diags"][planar_pid]
+    assert d2["status"] == 'FALLBACK', (
+        f"swallowed primary-route failure surfaced as {d2['status']!r}, expected FALLBACK"
+    )
+    assert d2["strategy"] == 'NURBS_UV'
+    assert "primary route" in d2["reason"], d2["reason"]
+    leftovers = [
+        v for v in props.retopo_object.data.vertices
+        if ((v.co[0] - marker[0]) ** 2 + (v.co[1] - marker[1]) ** 2
+            + (v.co[2] - marker[2]) ** 2) < 0.25
+    ]
+    assert not leftovers, (
+        f"{len(leftovers)} verts of the partial planar attempt survived rollback"
+    )
+    print(f"[PASS] 4h. Partial-return primary route rolled back, FALLBACK visible "
+          f"(patch {planar_pid})")
+
+    # Restore the post-4d mesh so steps 5/5a/6 keep their pre-M0 baseline.
+    stale_mesh = props.retopo_object.data
+    props.retopo_object.data = mesh_snapshot
+    bpy.data.meshes.remove(stale_mesh)
 
     # 5. Face gizmo controls: Quad Density, Relieve Edges, N-Gon Relief, Lock/Match
     # Select a CAD face
