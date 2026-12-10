@@ -19,7 +19,6 @@ lib64/
 parts/
 sdist/
 var/
-wheels/
 share/python-wheels/
 *.egg-info/
 .installed.cfg
@@ -221,3 +220,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# CADOrigami scratch artifacts & packaged builds
+*.blend
+*.blend1
+*.step
+*.stp
+*.STEP
+*.STP
+*.zip
+
+# Agent tooling cache
+.serena/

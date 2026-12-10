@@ -1,0 +1,829 @@
+"""
+Patch-Aware Quad Remesher for CADOrigami.
+
+Generates clean hard-surface quad meshes constrained to classified NURBS patches
+and boundary curves:
+  - Resolves target patches from explicit selection, curve adjacency, or all visible patches.
+  - Respects fillet segment resolution (and per-patch overrides) across fillet/chamfer arcs.
+  - Uses `topology.py` for planar multi-edge and holed patches.
+  - Builds boundary-matched Coons/UV quad grids on curved & fillet patches.
+  - Snaps interior vertices onto the underlying CAD surfaces via `PatchTargetCache`
+    (with optional exact OCCT projection when cached), welds shared borders,
+    tags `cad_origami_patch_id` / `cad_origami_patch_type` face layers, and assigns
+    semantic materials.
+"""
+
+import json
+import math
+import bpy
+import bmesh
+from mathutils import Vector
+
+from . import rf_core
+from . import topology
+from . import cad_step
+
+
+PATCH_TYPE_TO_INT = {
+    'PLANAR_FACE': 0,
+    'CURVED_FACE': 1,
+    'FILLET': 2,
+    'CHAMFER': 3,
+    'CURVE': 4,
+}
+
+INT_TO_PATCH_TYPE = {v: k for k, v in PATCH_TYPE_TO_INT.items()}
+
+
+def get_or_create_semantic_materials(settings):
+    """Returns 4 semantic materials `[Planar, Curved, Fillet, Chamfer]`."""
+    specs = [
+        ("CADOrigami_Mat_Planar", tuple(settings.color_planar)),
+        ("CADOrigami_Mat_Curved", tuple(settings.color_curved)),
+        ("CADOrigami_Mat_Fillet", tuple(settings.color_fillet)),
+        ("CADOrigami_Mat_Chamfer", (0.95, 0.65, 0.20, 1.0)),
+    ]
+    mats = []
+    for name, rgba in specs:
+        mat = bpy.data.materials.get(name)
+        if mat is None:
+            mat = bpy.data.materials.new(name=name)
+            mat.use_nodes = True
+        mat.diffuse_color = (rgba[0], rgba[1], rgba[2], 1.0)
+        if mat.use_nodes and mat.node_tree:
+            bsdf = mat.node_tree.nodes.get("Principled BSDF")
+            if bsdf is not None:
+                bsdf.inputs["Base Color"].default_value = (rgba[0], rgba[1], rgba[2], 1.0)
+                bsdf.inputs["Roughness"].default_value = 0.42
+        mats.append(mat)
+    return mats
+
+
+def _build_curve_lookup(settings):
+    """Maps `edge_id -> CADOrigamiPatchItem` for curve/edge items."""
+    by_eid = {}
+    for item in settings.patches:
+        if item.patch_type != 'CURVE':
+            continue
+        try:
+            eids = json.loads(item.edge_ids)
+        except Exception:
+            eids = []
+        for eid in eids:
+            by_eid[int(eid)] = item
+    return by_eid
+
+
+def _sample_curve_object_points(curve_obj, n_segs, depsgraph):
+    """Samples `n_segs + 1` points along a Blender NURBS curve object in world space."""
+    if curve_obj is None or curve_obj.type != 'CURVE':
+        return []
+
+    eval_obj = curve_obj.evaluated_get(depsgraph)
+    me = eval_obj.to_mesh()
+    if me is None:
+        return []
+
+    try:
+        if len(me.vertices) < 2:
+            return []
+        mw = curve_obj.matrix_world
+        raw = [mw @ v.co for v in me.vertices]
+        is_closed = bool(curve_obj.data.splines and curve_obj.data.splines[0].use_cyclic_u)
+        if is_closed and len(raw) >= 3:
+            raw.append(raw[0].copy())
+
+        # Arc-length resample to `n_segs + 1` points
+        cum = [0.0]
+        for i in range(1, len(raw)):
+            cum.append(cum[-1] + (raw[i] - raw[i - 1]).length)
+        total_len = cum[-1]
+        if total_len < 1e-9:
+            return [raw[0].copy() for _ in range(n_segs + 1)]
+
+        out = []
+        j = 0
+        for k in range(n_segs + 1):
+            target = total_len * (k / max(1, n_segs))
+            while j + 1 < len(cum) - 1 and cum[j + 1] < target:
+                j += 1
+            seg_len = cum[j + 1] - cum[j]
+            t = (target - cum[j]) / seg_len if seg_len > 1e-12 else 0.0
+            out.append(raw[j].lerp(raw[j + 1], max(0.0, min(1.0, t))))
+        return out
+    finally:
+        eval_obj.to_mesh_clear()
+
+
+def _curve_is_curved_obj(curve_obj, depsgraph):
+    if curve_obj is None or curve_obj.type != 'CURVE':
+        return False
+    pts = _sample_curve_object_points(curve_obj, 8, depsgraph)
+    if len(pts) < 3:
+        return False
+    p0, p1 = pts[0], pts[-1]
+    chord = p1 - p0
+    clen = chord.length
+    if clen < 1e-7:
+        return True  # Closed loop
+    cdir = chord / clen
+    max_dev = 0.0
+    for p in pts[1:-1]:
+        v = p - p0
+        perp = v - cdir * v.dot(cdir)
+        max_dev = max(max_dev, perp.length)
+    return max_dev > max(1e-5, clen * 0.01)
+
+
+def _sample_curve_item_points(curve_item, n_segs, depsgraph):
+    """Sample curve points from CAD reference cache (preferred) or legacy curve object."""
+    try:
+        from . import cad_reference
+        cache = cad_reference.get_cache()
+        eids = json.loads(curve_item.edge_ids) if getattr(curve_item, 'edge_ids', '[]') else []
+        if eids:
+            ed = cache.edges.get(int(eids[0]))
+            if ed and ed.points and len(ed.points) >= 2:
+                raw = [Vector(p) for p in ed.points]
+                cum=[0.0]
+                for i in range(1,len(raw)): cum.append(cum[-1]+(raw[i]-raw[i-1]).length)
+                total=cum[-1]
+                if total < 1e-9:
+                    return [raw[0].copy() for _ in range(n_segs+1)]
+                out=[]; j=0
+                for k in range(n_segs+1):
+                    target=total*(k/max(1,n_segs))
+                    while j+1 < len(cum)-1 and cum[j+1] < target: j+=1
+                    seg=cum[j+1]-cum[j]; t=(target-cum[j])/seg if seg>1e-12 else 0.0
+                    out.append(raw[j].lerp(raw[j+1], max(0.0,min(1.0,t))))
+                return out
+    except Exception:
+        pass
+    obj = getattr(curve_item, 'curve_object', None)
+    if obj is not None and getattr(obj, 'type', '') == 'CURVE':
+        return _sample_curve_object_points(obj, n_segs, depsgraph)
+    c = Vector(getattr(curve_item, 'center', (0,0,0)))
+    t = Vector(getattr(curve_item, 'tangent', (1,0,0)))
+    if t.length < 1e-9: t = Vector((1,0,0))
+    t.normalize(); l=0.001
+    return [c - t*l + (t*l*2.0)*(i/max(1,n_segs)) for i in range(n_segs+1)]
+
+
+def _curve_points_for_item(curve_item, depsgraph, n=8):
+    # Prefer CAD reference cache
+    try:
+        from . import cad_reference
+        cache = cad_reference.get_cache()
+        eids = json.loads(curve_item.edge_ids) if getattr(curve_item,'edge_ids','[]') else []
+        if eids:
+            ed = cache.edges.get(int(eids[0]))
+            if ed and len(ed.points) >= 2:
+                pts = [Vector(p) for p in ed.points]
+                # downsample
+                if len(pts) > n+1:
+                    step = max(1, (len(pts)-1)//n)
+                    pts = pts[::step]
+                    if pts[-1] != Vector(ed.points[-1]):
+                        pts.append(Vector(ed.points[-1]))
+                return pts
+    except Exception:
+        pass
+    obj = getattr(curve_item,'curve_object',None)
+    if obj is not None and getattr(obj,'type','') == 'CURVE':
+        return _sample_curve_object_points(obj, n, depsgraph)
+    return []
+
+
+def _curve_is_curved(curve_item_or_obj, depsgraph):
+    # Accept item or object
+    if hasattr(curve_item_or_obj, 'curve_object') or hasattr(curve_item_or_obj, 'edge_ids'):
+        pts = _curve_points_for_item(curve_item_or_obj, depsgraph, 8)
+    else:
+        pts = _sample_curve_object_points(curve_item_or_obj, 8, depsgraph)
+    if len(pts) < 3:
+        return False
+    p0, p1 = pts[0], pts[-1]
+    chord = p1 - p0
+    clen = chord.length
+    if clen < 1e-7:
+        return True
+    cdir = chord / clen
+    max_dev = 0.0
+    for p in pts[1:-1]:
+        v = p - p0
+        perp = v - cdir * v.dot(cdir)
+        max_dev = max(max_dev, perp.length)
+    return max_dev > max(1e-5, clen * 0.01)
+
+
+def _desired_edge_segments(curve_item, owner_patch, settings, depsgraph):
+    """Computes synchronized segment count for a boundary curve."""
+    c_obj = getattr(curve_item,'curve_object',None)
+    has_ref = False
+    try:
+        eids = json.loads(curve_item.edge_ids) if getattr(curve_item,'edge_ids','[]') else []
+        has_ref = bool(eids)
+    except Exception:
+        pass
+    if c_obj is None and not has_ref:
+        return max(1, settings.quad_density)
+
+    role = curve_item.surface_type
+    if role == 'FILLET_TANGENT_CURVE':
+        if not _curve_is_curved(curve_item, depsgraph):
+            return max(1, settings.quad_density)
+        return max(4, int(settings.curve_segments // 4))
+
+    # Check if this curve spans a fillet/chamfer arc
+    if owner_patch.patch_type in ('FILLET', 'CHAMFER') and _curve_is_curved(curve_item, depsgraph):
+        base_f = owner_patch.fillet_segments_override if owner_patch.fillet_segments_override > 0 else settings.fillet_segments
+        return max(1, int(base_f))
+
+    if _curve_is_curved(curve_item, depsgraph):
+        n_default = int(getattr(c_obj,'get',lambda k,d=None:d)("cad_origami_n_segs", settings.curve_segments // 2) if c_obj is not None else settings.curve_segments//2)
+        return max(4, min(settings.curve_segments, max(n_default, settings.quad_density)))
+
+    return max(1, int(settings.quad_density))
+
+
+def _chain_edge_polylines(edge_polys, tol=1e-4):
+    """Chains unordered edge polylines into closed loops of `[(pts, is_curved), ...]`."""
+    remaining = list(edge_polys)
+    loops = []
+
+    while remaining:
+        pts0, curved0 = remaining.pop(0)
+        if len(pts0) < 2:
+            continue
+        chain = [(pts0, curved0)]
+        start_pt = pts0[0]
+        end_pt = pts0[-1]
+
+        changed = True
+        while changed and (end_pt - start_pt).length > tol:
+            changed = False
+            best_idx = -1
+            best_rev = False
+            best_dist = tol * 5.0
+            for idx, (pts, _c) in enumerate(remaining):
+                if len(pts) < 2:
+                    continue
+                d_fwd = (pts[0] - end_pt).length
+                d_rev = (pts[-1] - end_pt).length
+                if d_fwd < best_dist:
+                    best_dist = d_fwd
+                    best_idx = idx
+                    best_rev = False
+                if d_rev < best_dist:
+                    best_dist = d_rev
+                    best_idx = idx
+                    best_rev = True
+            if best_idx >= 0:
+                pts_next, curved_next = remaining.pop(best_idx)
+                if best_rev:
+                    pts_next = list(reversed(pts_next))
+                chain.append((pts_next, curved_next))
+                end_pt = pts_next[-1]
+                changed = True
+
+        loops.append(chain)
+    return loops
+
+
+def _make_patch_frame(normal_vec, tangent_vec):
+    n = Vector(normal_vec)
+    if n.length < 1e-6:
+        n = Vector((0.0, 0.0, 1.0))
+    n.normalize()
+    t = Vector(tangent_vec)
+    t = t - n * t.dot(n)
+    if t.length < 1e-6:
+        ref = Vector((1.0, 0.0, 0.0)) if abs(n.x) < 0.9 else Vector((0.0, 1.0, 0.0))
+        t = ref.cross(n)
+    t.normalize()
+    b = n.cross(t).normalized()
+    return t, b, n
+
+
+def _project_pt_to_patch(patch_id, co_world, target_cache, strength, scale_factor):
+    if strength <= 1e-4:
+        return Vector(co_world)
+    res_ocp = cad_step.project_point_ocp(patch_id, co_world, scale_factor=scale_factor)
+    if res_ocp is not None:
+        snapped = res_ocp[0]
+        return Vector(co_world).lerp(snapped, strength)
+    if target_cache is not None:
+        snapped, _norm, _dist = target_cache.sample_patch_surface(patch_id, co_world, strength=strength)
+        return snapped
+    return Vector(co_world)
+
+
+def _remesh_planar_patch(bm, patch_item, loops, target_cache, settings, patch_layer, ptype_layer, mat_idx):
+    """Builds clean quad topology for a `PLANAR_FACE` using `topology.py`."""
+    if not loops:
+        return 0
+
+    origin = Vector(patch_item.center)
+    u_axis, v_axis, n_axis = _make_patch_frame(patch_item.normal, patch_item.tangent)
+
+    def to_2d(p):
+        d = p - origin
+        return (d.dot(u_axis), d.dot(v_axis))
+
+    def to_3d(xy):
+        return origin + u_axis * xy[0] + v_axis * xy[1]
+
+    # Convert chained loops into vertex sequences (outer loop = largest area)
+    loop_verts_3d = []
+    loop_areas = []
+    for chain in loops:
+        pts3 = []
+        for seg_pts, _curved in chain:
+            pts3.extend(seg_pts[:-1])
+        if len(pts3) < 3:
+            continue
+        pts2 = [to_2d(p) for p in pts3]
+        area = abs(topology.signed_area_2d(pts2))
+        loop_verts_3d.append((pts3, pts2, chain))
+        loop_areas.append(area)
+
+    if not loop_verts_3d:
+        return 0
+
+    outer_idx = max(range(len(loop_areas)), key=lambda i: loop_areas[i])
+    outer_pts3, outer_pts2, _outer_chain = loop_verts_3d[outer_idx]
+
+    # Ensure outer loop is CCW in 2D
+    if topology.signed_area_2d(outer_pts2) < 0.0:
+        outer_pts3 = list(reversed(outer_pts3))
+        outer_pts2 = list(reversed(outer_pts2))
+
+    # Ensure even perimeter count if odd (by splitting longest edge once)
+    if len(outer_pts3) % 2 == 1 and len(outer_pts3) >= 3:
+        best_i = max(range(len(outer_pts3)), key=lambda i: (outer_pts3[(i + 1) % len(outer_pts3)] - outer_pts3[i]).length)
+        nxt = (best_i + 1) % len(outer_pts3)
+        mid3 = outer_pts3[best_i].lerp(outer_pts3[nxt], 0.5)
+        outer_pts3.insert(best_i + 1, mid3)
+        outer_pts2.insert(best_i + 1, to_2d(mid3))
+
+    inner_loops_3d = []
+    inner_loops_2d = []
+    for i, (pts3, pts2, _c) in enumerate(loop_verts_3d):
+        if i == outer_idx:
+            continue
+        if topology.signed_area_2d(pts2) > 0.0:
+            pts3 = list(reversed(pts3))
+            pts2 = list(reversed(pts2))
+        if len(pts3) % 2 == 1 and len(pts3) >= 3:
+            mid3 = pts3[0].lerp(pts3[1], 0.5)
+            pts3.insert(1, mid3)
+            pts2.insert(1, to_2d(mid3))
+        inner_loops_3d.append(pts3)
+        inner_loops_2d.append(pts2)
+
+    # Run topology.select_and_build_planar_topology in mm-normalized 2D coords
+    inv_scale = 1.0 / max(1e-9, float(settings.scale_factor))
+    outer_mm = [(p[0] * inv_scale, p[1] * inv_scale) for p in outer_pts2]
+    holes_mm = [[(p[0] * inv_scale, p[1] * inv_scale) for p in hl] for hl in inner_loops_2d]
+
+    faces_created = 0
+    try:
+        plan = topology.select_and_build_planar_topology(
+            outer_mm,
+            holes_mm,
+            collar_width=2.0 if settings.hole_collar else 0.0,
+            collar_rings=1,
+            enable_stepdown=True,
+            relax_iters=int(settings.relax_iterations),
+        )
+        patch2d = plan.patch if plan is not None else None
+        if patch2d is not None and patch2d.faces:
+            outer_bm = [bm.verts.new(p) for p in outer_pts3]
+            inner_bm = [[bm.verts.new(p) for p in il3] for il3 in inner_loops_3d]
+            all_bm = list(outer_bm)
+            for ilb in inner_bm:
+                all_bm.extend(ilb)
+
+            n_boundary = len(all_bm)
+            for idx in range(n_boundary, len(patch2d.points)):
+                px, py = patch2d.points[idx]
+                p2_m = (px * settings.scale_factor, py * settings.scale_factor)
+                p3 = _project_pt_to_patch(
+                    patch_item.patch_id,
+                    to_3d(p2_m),
+                    target_cache,
+                    settings.surface_snap_strength,
+                    settings.scale_factor,
+                )
+                all_bm.append(bm.verts.new(p3))
+
+            for poly_indices in patch2d.faces:
+                fverts = [all_bm[vi] for vi in poly_indices if 0 <= vi < len(all_bm)]
+                if len(fverts) < 3 or len(set(fverts)) != len(fverts):
+                    continue
+                try:
+                    f = bm.faces.new(fverts)
+                    f[patch_layer] = patch_item.patch_id
+                    f[ptype_layer] = PATCH_TYPE_TO_INT.get(patch_item.patch_type, 0)
+                    f.material_index = mat_idx
+                    faces_created += 1
+                except ValueError:
+                    pass
+    except Exception:
+        faces_created = 0
+
+    if faces_created == 0 and len(outer_pts3) >= 3:
+        # Clean planar fallback: single boundary face (or triangle fan if inner loops exist)
+        try:
+            fverts = [bm.verts.new(p) for p in outer_pts3]
+            f = bm.faces.new(fverts)
+            f[patch_layer] = patch_item.patch_id
+            f[ptype_layer] = PATCH_TYPE_TO_INT.get(patch_item.patch_type, 0)
+            f.material_index = mat_idx
+            faces_created += 1
+        except ValueError:
+            pass
+
+    return faces_created
+
+
+def _coons_point(u, v, c_u0, c_u1, c_0v, c_1v):
+    """Evaluates a bilinear Coons patch from 4 boundary curves parameterized on [0, 1]."""
+    def eval_curve(pts, t):
+        if not pts:
+            return Vector((0.0, 0.0, 0.0))
+        if len(pts) == 1:
+            return pts[0]
+        ft = max(0.0, min(1.0, t)) * (len(pts) - 1)
+        i0 = int(math.floor(ft))
+        i1 = min(len(pts) - 1, i0 + 1)
+        frac = ft - i0
+        return pts[i0].lerp(pts[i1], frac)
+
+    p00 = c_u0[0]
+    p10 = c_u0[-1]
+    p01 = c_u1[0]
+    p11 = c_u1[-1]
+
+    lu = eval_curve(c_u0, u) * (1.0 - v) + eval_curve(c_u1, u) * v
+    lv = eval_curve(c_0v, v) * (1.0 - u) + eval_curve(c_1v, v) * u
+    bilin = (
+        p00 * (1.0 - u) * (1.0 - v)
+        + p10 * u * (1.0 - v)
+        + p01 * (1.0 - u) * v
+        + p11 * u * v
+    )
+    return lu + lv - bilin
+
+
+def _remesh_4edge_coons_patch(bm, patch_item, chain, target_cache, settings, patch_layer, ptype_layer, mat_idx):
+    """Builds a structured quad grid across a 4-edge curved/fillet/chamfer patch."""
+    if len(chain) != 4:
+        return 0
+
+    e0, e1, e2, e3 = [seg[0] for seg in chain]
+    # Orient opposite edges consistently:
+    # u0 = e0 (0->1), v1 = e1 (0->1), u1 = reversed(e2) (0->1), v0 = reversed(e3) (0->1)
+    c_u0 = list(e0)
+    c_1v = list(e1)
+    c_u1 = list(reversed(e2))
+    c_0v = list(reversed(e3))
+
+    def resample(pts, count):
+        if len(pts) - 1 == count:
+            return pts
+        out = []
+        for k in range(count + 1):
+            ft = (k / max(1, count)) * (len(pts) - 1)
+            i0 = int(math.floor(ft))
+            i1 = min(len(pts) - 1, i0 + 1)
+            out.append(pts[i0].lerp(pts[i1], ft - i0))
+        return out
+
+    nu = max(len(c_u0) - 1, len(c_u1) - 1, 1)
+    nv = max(len(c_0v) - 1, len(c_1v) - 1, 1)
+
+    c_u0 = resample(c_u0, nu)
+    c_u1 = resample(c_u1, nu)
+    c_0v = resample(c_0v, nv)
+    c_1v = resample(c_1v, nv)
+
+    grid = []
+    for iu in range(nu + 1):
+        u = iu / nu
+        row = []
+        for iv in range(nv + 1):
+            v = iv / nv
+            if iv == 0:
+                co = c_u0[iu]
+            elif iv == nv:
+                co = c_u1[iu]
+            elif iu == 0:
+                co = c_0v[iv]
+            elif iu == nu:
+                co = c_1v[iv]
+            else:
+                co = _coons_point(u, v, c_u0, c_u1, c_0v, c_1v)
+                co = _project_pt_to_patch(
+                    patch_item.patch_id,
+                    co,
+                    target_cache,
+                    settings.surface_snap_strength,
+                    settings.scale_factor,
+                )
+            row.append(bm.verts.new(co))
+        grid.append(row)
+
+    faces_created = 0
+    for iu in range(nu):
+        for iv in range(nv):
+            v00 = grid[iu][iv]
+            v10 = grid[iu + 1][iv]
+            v11 = grid[iu + 1][iv + 1]
+            v01 = grid[iu][iv + 1]
+            verts = [v00, v10, v11, v01]
+            if len(set(verts)) < 3:
+                continue
+            # Collapse degenerate pole triangles cleanly if endpoints meet
+            uniq = []
+            for v in verts:
+                if v not in uniq:
+                    uniq.append(v)
+            if len(uniq) < 3:
+                continue
+            try:
+                f = bm.faces.new(uniq)
+                f[patch_layer] = patch_item.patch_id
+                f[ptype_layer] = PATCH_TYPE_TO_INT.get(patch_item.patch_type, 1)
+                f.material_index = mat_idx
+                faces_created += 1
+            except ValueError:
+                pass
+    return faces_created
+
+
+def _remesh_nurbs_uv_grid(bm, patch_item, target_cache, settings, depsgraph, patch_layer, ptype_layer, mat_idx):
+    """Fallback remesher: sample CAD BRep face UV grid (preferred) or legacy NURBS object."""
+    # CAD reference path (no Blender NURBS objects)
+    try:
+        from . import cad_reference
+        cache = cad_reference.get_cache()
+        rec = cache.get_face(int(patch_item.patch_id))
+    except Exception:
+        rec = None
+    if rec is not None and getattr(rec, 'face', None) is not None:
+        try:
+            from OCP.BRepAdaptor import BRepAdaptor_Surface
+            adaptor = BRepAdaptor_Surface(rec.face, True)
+            u0, u1 = float(adaptor.FirstUParameter()), float(adaptor.LastUParameter())
+            v0, v1 = float(adaptor.FirstVParameter()), float(adaptor.LastVParameter())
+            nu = max(2, int(settings.quad_density))
+            nv = max(2, int(settings.quad_density))
+            if patch_item.patch_type in ('FILLET', 'CHAMFER'):
+                f_segs = patch_item.fillet_segments_override if patch_item.fillet_segments_override > 0 else settings.fillet_segments
+                nu = max(2, int(max(f_segs, 2)))
+                nv = max(2, int(max(settings.quad_density, 2)))
+            scale = float(getattr(settings, 'scale_factor', 0.001))
+            grid = []
+            for iu in range(nu + 1):
+                u = u0 + (u1 - u0) * (iu / nu)
+                row = []
+                for iv in range(nv + 1):
+                    v = v0 + (v1 - v0) * (iv / nv)
+                    p = adaptor.Value(u, v)
+                    co = (float(p.X()) * scale, float(p.Y()) * scale, float(p.Z()) * scale)
+                    row.append(bm.verts.new(co))
+                grid.append(row)
+            faces_created = 0
+            for iu in range(nu):
+                for iv in range(nv):
+                    verts = [grid[iu][iv], grid[iu + 1][iv], grid[iu + 1][iv + 1], grid[iu][iv + 1]]
+                    try:
+                        f = bm.faces.new(verts)
+                        f[patch_layer] = patch_item.patch_id
+                        f[ptype_layer] = PATCH_TYPE_TO_INT.get(patch_item.patch_type, 1)
+                        f.material_index = mat_idx
+                        faces_created += 1
+                    except ValueError:
+                        pass
+            return faces_created
+        except Exception:
+            pass
+
+    # Legacy NURBS object fallback
+    surf_obj = getattr(patch_item, 'surface_object', None)
+    if surf_obj is None or getattr(surf_obj, 'type', '') != 'SURFACE' or not getattr(surf_obj.data, 'splines', None):
+        return 0
+    eval_obj = surf_obj.evaluated_get(depsgraph)
+    me = eval_obj.to_mesh()
+    if me is None:
+        return 0
+    try:
+        if len(me.vertices) == 0 or len(me.polygons) == 0:
+            return 0
+        mw = surf_obj.matrix_world
+        vert_map = [bm.verts.new(mw @ v.co) for v in me.vertices]
+        faces_created = 0
+        for p in me.polygons:
+            fverts = [vert_map[vi] for vi in p.vertices]
+            if len(fverts) < 3:
+                continue
+            try:
+                f = bm.faces.new(fverts)
+                f[patch_layer] = patch_item.patch_id
+                f[ptype_layer] = PATCH_TYPE_TO_INT.get(patch_item.patch_type, 1)
+                f.material_index = mat_idx
+                faces_created += 1
+            except ValueError:
+                pass
+        return faces_created
+    finally:
+        eval_obj.to_mesh_clear()
+
+
+def resolve_target_patches(context, settings, scope='ALL_VISIBLE'):
+    """Resolves the list of surface `CADOrigamiPatchItem`s to remesh."""
+    surf_patches = [p for p in settings.patches if p.patch_type != 'CURVE']
+    if not surf_patches:
+        return []
+
+    by_id = {p.patch_id: p for p in surf_patches}
+
+    if scope == 'ALL_VISIBLE':
+        return [p for p in surf_patches if p.visible]
+
+    selected_ids = set()
+    if scope == 'FROM_CURVE':
+        # Check selected curve items and selected curve objects in viewport
+        for item in settings.patches:
+            if item.patch_type != 'CURVE':
+                continue
+            obj_sel = bool(item.curve_object and item.curve_object.select_get())
+            if item.selected or obj_sel:
+                try:
+                    for apid in json.loads(item.adj_patch_ids):
+                        selected_ids.add(int(apid))
+                except Exception:
+                    pass
+        if not selected_ids:
+            active = settings.get_active_patch()
+            if active is not None and active.patch_type == 'CURVE':
+                try:
+                    for apid in json.loads(active.adj_patch_ids):
+                        selected_ids.add(int(apid))
+                except Exception:
+                    pass
+    else:
+        # SELECTED scope
+        for item in surf_patches:
+            obj_sel = bool(item.surface_object and item.surface_object.select_get())
+            if item.selected or obj_sel:
+                selected_ids.add(item.patch_id)
+        if not selected_ids:
+            active = settings.get_active_patch()
+            if active is not None and active.patch_type != 'CURVE':
+                selected_ids.add(active.patch_id)
+
+    return [by_id[pid] for pid in sorted(selected_ids) if pid in by_id]
+
+
+def remesh_patches(context, settings, scope='ALL_VISIBLE'):
+    """
+    Executes patch-aware quad remeshing over `scope` ('ALL_VISIBLE', 'SELECTED', 'FROM_CURVE').
+    Builds/updates `settings.retopo_object` and returns a summary dict.
+    """
+    target_patches = resolve_target_patches(context, settings, scope=scope)
+    if not target_patches:
+        raise RuntimeError("No target CAD face patches found for remeshing. Select a face or make patches visible.")
+
+    if context.active_object is not None and context.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+    depsgraph = context.evaluated_depsgraph_get()
+    target_cache = rf_core.PatchTargetCache()
+    target_cache.build_from_scene(context, visible_only=False)
+
+    curve_by_eid = _build_curve_lookup(settings)
+
+    bm = bmesh.new()
+    patch_layer = bm.faces.layers.int.new("cad_origami_patch_id")
+    ptype_layer = bm.faces.layers.int.new("cad_origami_patch_type")
+
+    mat_slot_map = {
+        'PLANAR_FACE': 0,
+        'CURVED_FACE': 1,
+        'FILLET': 2,
+        'CHAMFER': 3,
+    }
+
+    # Pre-sample boundary curves once with synchronized segment counts
+    sampled_curve_cache = {}
+    for p_item in target_patches:
+        try:
+            eids = json.loads(p_item.edge_ids)
+        except Exception:
+            eids = []
+        for eid in eids:
+            eid = int(eid)
+            if eid in sampled_curve_cache:
+                continue
+            c_item = curve_by_eid.get(eid)
+            if c_item is None:
+                continue
+            seg_count = _desired_edge_segments(c_item, p_item, settings, depsgraph)
+            pts = _sample_curve_item_points(c_item, seg_count, depsgraph)
+            if pts:
+                sampled_curve_cache[eid] = (pts, _curve_is_curved(c_item, depsgraph))
+
+    faces_total = 0
+    for p_item in target_patches:
+        mat_idx = mat_slot_map.get(p_item.patch_type, 1)
+        try:
+            eids = json.loads(p_item.edge_ids)
+        except Exception:
+            eids = []
+
+        edge_polys = []
+        for eid in eids:
+            entry = sampled_curve_cache.get(int(eid))
+            if entry is not None and len(entry[0]) >= 2:
+                edge_polys.append(entry)
+
+        loops = _chain_edge_polylines(edge_polys) if edge_polys else []
+        created = 0
+
+        if p_item.patch_type == 'PLANAR_FACE' and loops:
+            created = _remesh_planar_patch(
+                bm, p_item, loops, target_cache, settings, patch_layer, ptype_layer, mat_idx
+            )
+        elif p_item.patch_type in ('FILLET', 'CHAMFER', 'CURVED_FACE') and len(loops) == 1 and len(loops[0]) == 4:
+            created = _remesh_4edge_coons_patch(
+                bm, p_item, loops[0], target_cache, settings, patch_layer, ptype_layer, mat_idx
+            )
+
+        if created == 0:
+            created = _remesh_nurbs_uv_grid(
+                bm, p_item, target_cache, settings, depsgraph, patch_layer, ptype_layer, mat_idx
+            )
+
+        faces_total += created
+
+    # Weld shared boundary vertices across patches (locked boundaries respected by caller scope)
+    if settings.auto_merge_threshold > 0.0 and len(bm.verts) > 0:
+        bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=float(settings.auto_merge_threshold))
+
+    # Fix face normals against underlying CAD surfaces
+    bm.normal_update()
+    for f in bm.faces:
+        pid = f[patch_layer]
+        res = target_cache.project_point(f.calc_center_median(), patch_id=pid)
+        if res is not None:
+            _loc, surf_n, _d, _mpid = res
+            if f.normal.dot(surf_n) < 0.0:
+                f.normal_flip()
+
+    # Mark patch boundary edges sharp / seam when requested
+    if settings.respect_patch_boundaries:
+        for e in bm.edges:
+            if len(e.link_faces) == 2:
+                if e.link_faces[0][patch_layer] != e.link_faces[1][patch_layer]:
+                    e.smooth = False
+            else:
+                e.smooth = False
+
+    bm.normal_update()
+
+    # Write into target retopo object (or create one)
+    retopo_obj = settings.retopo_object
+    if retopo_obj is None or retopo_obj.type != 'MESH' or retopo_obj.name not in bpy.data.objects:
+        mesh = bpy.data.meshes.new("CADOrigami_Retopo_Mesh")
+        retopo_obj = bpy.data.objects.new("CADOrigami_Retopo", mesh)
+        context.collection.objects.link(retopo_obj)
+        settings.retopo_object = retopo_obj
+
+    bm.to_mesh(retopo_obj.data)
+    bm.free()
+
+    mats = get_or_create_semantic_materials(settings)
+    retopo_obj.data.materials.clear()
+    for m in mats:
+        retopo_obj.data.materials.append(m)
+
+    retopo_obj.data.update()
+    bpy.ops.object.select_all(action='DESELECT')
+    retopo_obj.select_set(True)
+    context.view_layer.objects.active = retopo_obj
+
+    quads = sum(1 for p in retopo_obj.data.polygons if len(p.vertices) == 4)
+    tris = sum(1 for p in retopo_obj.data.polygons if len(p.vertices) == 3)
+    ngons = sum(1 for p in retopo_obj.data.polygons if len(p.vertices) > 4)
+
+    return {
+        "patches_remeshed": len(target_patches),
+        "verts": len(retopo_obj.data.vertices),
+        "faces": len(retopo_obj.data.polygons),
+        "quads": quads,
+        "tris": tris,
+        "ngons": ngons,
+        "object_name": retopo_obj.name,
+    }

@@ -1,0 +1,33 @@
+schema_version = "1.0.0"
+
+id = "cad_origami"
+version = "1.0.0"
+name = "CADOrigami"
+tagline = "STEP CAD reference hard-surface retopology suite"
+maintainer = "CADOrigami Contributors"
+type = "add-on"
+
+blender_version_min = "5.3.0"
+license = ["SPDX:GPL-3.0-or-later"]
+platforms = ["windows-x64"]
+
+wheels = [
+  "./wheels/cadquery_ocp_novtk-8.0.1.1.0-cp313-cp313-win_amd64.whl",
+  "./wheels/cadquery_ocp_proxy-8.0.1.1.0-py3-none-any.whl",
+]
+
+[permissions]
+files = "Import .STEP CAD files and export validation CSV reports"
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "/.git/",
+  "/*.zip",
+  "/build.bat",
+  "/*.blend",
+  "/*.blend1",
+  "/*.step",
+  "/*.stp",
+  "/tests/",
+]
