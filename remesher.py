@@ -1633,8 +1633,17 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
         vert_count_patch = len(bm.verts)
 
         try:
+            # A committed region loop overrides the imported face boundary. The
+            # boundary is kept in `edge_ids` for display/isolation/adjacency, so
+            # an interior region can build without destroying it. `getattr`
+            # keeps synthetic patch stubs (tests) working.
             try:
-                eids = json.loads(p_item.edge_ids)
+                region_ids = json.loads(
+                    getattr(p_item, 'region_edge_ids', '') or "[]")
+            except Exception:
+                region_ids = []
+            try:
+                eids = region_ids if region_ids else json.loads(p_item.edge_ids)
             except Exception:
                 eids = []
 

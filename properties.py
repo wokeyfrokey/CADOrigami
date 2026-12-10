@@ -158,6 +158,17 @@ class CADOrigamiPatchItem(bpy.types.PropertyGroup):
 
     adj_patch_ids: StringProperty(name="Adjacent Patches (JSON)", default="[]")
     edge_ids: StringProperty(name="Edge IDs (JSON)", default="[]")
+    # M2c interior region: when non-empty, the build uses this loop instead of
+    # the imported boundary in `edge_ids`. The loop defines the ENCLOSED AREA,
+    # not the complement -- the region is built and the rest of the face is
+    # deliberately left unbuilt. `edge_ids` keeps the imported boundary for
+    # display, isolation and adjacency. Patch ids are positional, so this is
+    # valid for the current CAD import only (cleared on re-import).
+    region_edge_ids: StringProperty(
+        name="Region Edges (JSON)",
+        description="Committed region loop; when set the build uses it instead of the imported face boundary. Defines the enclosed area, not the complement. Valid for the current CAD import only (cleared on re-import).",
+        default="[]",
+    )
 
     center: FloatVectorProperty(name="Center", size=3, subtype='TRANSLATION', default=(0.0, 0.0, 0.0))
     normal: FloatVectorProperty(name="Normal", size=3, subtype='DIRECTION', default=(0.0, 0.0, 1.0))
@@ -466,11 +477,12 @@ class CADOrigamiSettings(bpy.types.PropertyGroup):
     selected_edge_id: IntProperty(name="Selected CAD Edge ID", default=-1, min=-1)
 
     # M2b region selection: written only by a click (never by hover), so the
-    # panel/HUD always describe what the user committed. `region_edge_ids` is
-    # the committed edge union (JSON); a READY region also lands on its owner
-    # face's `edge_ids`, which is what the remesh dispatch consumes.
+    # panel/HUD always describe what the user committed. `selection_edge_ids`
+    # is the active committed edge union (JSON, transient); a READY region is
+    # committed to its owner face's per-patch `region_edge_ids`, which is what
+    # the remesh dispatch consults before the imported `edge_ids`.
     # Read-only from the UI; the operator owns the values.
-    region_edge_ids: StringProperty(name="Region Edges (JSON)", default="[]")
+    selection_edge_ids: StringProperty(name="Selection Edges (JSON)", default="[]")
     region_status: StringProperty(name="Region Status", default="")
     region_reason: StringProperty(name="Region Reason", default="")
     region_owner_patch_id: IntProperty(name="Region Owner Face", default=-1, min=-1)
