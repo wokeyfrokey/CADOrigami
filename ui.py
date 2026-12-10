@@ -2,6 +2,8 @@
 N-Panel UI for CADOrigami (`VIEW_3D` -> `UI` -> `CADOrigami`).
 """
 
+import json
+
 import bpy
 
 
@@ -37,6 +39,41 @@ def _region_icon(status):
     }.get(status, 'QUESTION')
 
 
+def _json_ids(raw):
+    """Parses a JSON edge-id list; anything malformed reads as empty."""
+    try:
+        return [int(e) for e in json.loads(raw or "[]")]
+    except Exception:
+        return []
+
+
+def _owner_row(props, owner_id):
+    """Returns the CAD face row for a patch id, or None."""
+    try:
+        owner_id = int(owner_id)
+    except (TypeError, ValueError):
+        return None
+    if owner_id < 0:
+        return None
+    return next(
+        (p for p in props.patches
+         if p.patch_type != 'CURVE' and int(p.patch_id) == owner_id), None)
+
+
+def _wrapped_label(layout, text, width=46):
+    """Emits a long reason as short labels (`label()` does not wrap)."""
+    line = ""
+    for word in str(text).split():
+        candidate = (line + " " + word).strip()
+        if line and len(candidate) > width:
+            layout.label(text=line)
+            line = word
+        else:
+            line = candidate
+    if line:
+        layout.label(text=line)
+
+
 class CADORIGAMI_UL_patches(bpy.types.UIList):
     """Patch & Curve list displaying semantic classification, selection, and visibility."""
 
@@ -66,11 +103,12 @@ class CADORIGAMI_UL_patches(bpy.types.UIList):
 
 class CADORIGAMI_PT_main(bpy.types.Panel):
     """STEP Import & Reference NURBS Settings."""
-    bl_label = "CADOrigami — STEP to NURBS"
+    bl_label = "1. STEP Import & Reference"
     bl_idname = "CADORIGAMI_PT_main"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "CADOrigami"
+    bl_order = 1
 
     def draw(self, context):
         layout = self.layout
@@ -102,13 +140,92 @@ class CADORIGAMI_PT_main(bpy.types.Panel):
         box.prop(props, "retopo_object")
 
 
+class CADORIGAMI_PT_region_builder(bpy.types.Panel):
+    """Select a closed CAD loop, commit it, and build the enclosed region."""
+    bl_label = "2. Region Builder"
+    bl_idname = "CADORIGAMI_PT_region_builder"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "CADOrigami"
+    bl_order = 2
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.cad_origami
+
+        row = layout.row()
+        row.scale_y = 1.3
+        row.operator(
+            "cad_origami.select_cad_face",
+            text="Select CAD Face/Edge",
+            icon='RESTRICT_SELECT_OFF',
+        )
+
+        status = props.region_status
+        if not status:
+            layout.label(text="No region yet: click CAD edges to close a loop.", icon='INFO')
+        else:
+            box = layout.box()
+            head = box.row(align=True)
+            head.label(text=f"Status: {status}", icon=_region_icon(status))
+            if props.region_expected_route in ('PLANAR', 'COONS'):
+                head.label(text=f"Route: {props.region_expected_route}", icon='MOD_BEVEL')
+            n_edges = len(_json_ids(props.selection_edge_ids))
+            if status == 'READY':
+                box.label(text=f"{n_edges} edges · closed", icon='CHECKMARK')
+            else:
+                box.label(
+                    text=f"{n_edges} edges · gap {props.region_gap_mm:.2f}mm",
+                    icon='INFO',
+                )
+            if props.region_owner_patch_id >= 0:
+                box.label(text=f"Owner face: {props.region_owner_patch_id}")
+
+            # Committed-only notes. A READY status means a click landed, so the
+            # panel never reports hover state -- hover writes nothing (M2b).
+            if status == 'READY':
+                owner = _owner_row(props, props.region_owner_patch_id)
+                if owner is not None:
+                    region = set(_json_ids(owner.region_edge_ids))
+                    boundary = set(_json_ids(owner.edge_ids))
+                    if region and boundary and region != boundary:
+                        box.label(
+                            text="Interior: face boundary retained, not built",
+                            icon='INFO',
+                        )
+                if props.region_seam_used:
+                    box.label(
+                        text="Seam-class boundary: projected layout",
+                        icon='INFO',
+                    )
+            if props.region_reason:
+                _wrapped_label(box, props.region_reason)
+
+        row = layout.row(align=True)
+        row.scale_y = 1.2
+        row.operator(
+            "cad_origami.clear_region_override",
+            text="Clear Region Override",
+            icon='X',
+        )
+        op = row.operator(
+            "cad_origami.remesh_patches",
+            text="Remesh Selected",
+            icon='MOD_REMESH',
+        )
+        op.scope = 'SELECTED'
+
+
 class CADORIGAMI_PT_patches(bpy.types.Panel):
     """Semantic Patch Classification, Filtering & Manual Override."""
-    bl_label = "2. Patches & Curves"
+    bl_label = "4. Patches & Curves"
     bl_idname = "CADORIGAMI_PT_patches"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "CADOrigami"
+    bl_order = 4
+    bl_options = {'DEFAULT_CLOSED'}
+    default_closed = True
 
     def draw(self, context):
         layout = self.layout
@@ -181,16 +298,6 @@ class CADORIGAMI_PT_patches(bpy.types.Panel):
             if active.resolve_reason:
                 rbox.label(text=active.resolve_reason, icon='INFO')
 
-        if props.region_status:
-            box = layout.box()
-            box.label(text=f"Region: {props.region_status}", icon=_region_icon(props.region_status))
-            if props.region_expected_route in ('PLANAR', 'COONS'):
-                box.label(text=f"Route: {props.region_expected_route}", icon='MOD_BEVEL')
-            if props.region_reason:
-                box.label(text=props.region_reason, icon='INFO')
-            if props.region_owner_patch_id >= 0:
-                box.label(text=f"Owner face: {props.region_owner_patch_id} | Gap: {props.region_gap_mm:.3f}mm")
-
 
 class CADORIGAMI_PT_remesh(bpy.types.Panel):
     """Patch-Aware Quad Remesher."""
@@ -199,22 +306,11 @@ class CADORIGAMI_PT_remesh(bpy.types.Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "CADOrigami"
+    bl_order = 3
 
     def draw(self, context):
         layout = self.layout
-        props = context.scene.cad_origami
 
-        col = layout.column(align=True)
-        col.prop(props, "fillet_segments")
-        col.prop(props, "curve_segments")
-        col.prop(props, "quad_density")
-        col.prop(props, "surface_snap_strength")
-        col.prop(props, "relax_iterations")
-        col.prop(props, "auto_merge_threshold")
-        col.prop(props, "respect_patch_boundaries")
-        col.prop(props, "hole_collar")
-
-        layout.separator(factor=0.4)
         row = layout.row(align=True)
         row.scale_y = 1.25
         op = row.operator("cad_origami.remesh_patches", text="Remesh All Visible", icon='MOD_REMESH')
@@ -227,13 +323,44 @@ class CADORIGAMI_PT_remesh(bpy.types.Panel):
         op.scope = 'FROM_CURVE'
 
 
+class CADORIGAMI_PT_remesh_density(bpy.types.Panel):
+    """Global density policy; a committed region may override it per edge."""
+    bl_label = "Density fallbacks"
+    bl_idname = "CADORIGAMI_PT_remesh_density"
+    bl_parent_id = "CADORIGAMI_PT_remesh"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "CADOrigami"
+    bl_options = {'DEFAULT_CLOSED'}
+    default_closed = True
+
+    def draw(self, context):
+        layout = self.layout
+        props = context.scene.cad_origami
+
+        layout.label(
+            text="Used where no per-edge region count is set.",
+            icon='INFO',
+        )
+        col = layout.column(align=True)
+        col.prop(props, "fillet_segments")
+        col.prop(props, "curve_segments")
+        col.prop(props, "quad_density")
+        col.prop(props, "surface_snap_strength")
+        col.prop(props, "relax_iterations")
+        col.prop(props, "auto_merge_threshold")
+        col.prop(props, "respect_patch_boundaries")
+        col.prop(props, "hole_collar")
+
+
 class CADORIGAMI_PT_retopo_tools(bpy.types.Panel):
     """Hard-Surface Manual Retopo Tools, 3D Gizmos & Overlays."""
-    bl_label = "4. Hard-Surface Retopo & Gizmos"
+    bl_label = "5. Hard-Surface Retopo & Gizmos"
     bl_idname = "CADORIGAMI_PT_retopo_tools"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "CADOrigami"
+    bl_order = 5
 
     def draw(self, context):
         layout = self.layout
@@ -324,11 +451,12 @@ class CADORIGAMI_PT_retopo_tools(bpy.types.Panel):
 
 class CADORIGAMI_PT_validation(bpy.types.Panel):
     """Hard-Surface Validation & Diagnostics."""
-    bl_label = "5. Validation"
+    bl_label = "6. Validation"
     bl_idname = "CADORIGAMI_PT_validation"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "CADOrigami"
+    bl_order = 6
 
     def draw(self, context):
         layout = self.layout
@@ -362,8 +490,10 @@ class CADORIGAMI_PT_validation(bpy.types.Panel):
 classes = (
     CADORIGAMI_UL_patches,
     CADORIGAMI_PT_main,
-    CADORIGAMI_PT_patches,
+    CADORIGAMI_PT_region_builder,
     CADORIGAMI_PT_remesh,
+    CADORIGAMI_PT_remesh_density,
+    CADORIGAMI_PT_patches,
     CADORIGAMI_PT_retopo_tools,
     CADORIGAMI_PT_validation,
 )

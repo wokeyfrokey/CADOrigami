@@ -105,6 +105,7 @@ def _clear_region_state(props):
     props.region_owner_patch_id = -1
     props.region_gap_mm = 0.0
     props.region_expected_route = ""
+    props.region_seam_used = False
 
 
 def _region_edges_and_scale(props):
@@ -186,6 +187,7 @@ def _write_region_state(props, build):
     props.region_owner_patch_id = int(build.owner_patch_id)
     props.region_gap_mm = float(build.gap_mm)
     props.region_expected_route = str(build.expected_route)
+    props.region_seam_used = bool(build.seam_used)
 
 
 def apply_region_click(props, chain, committed, remove=False):
@@ -241,6 +243,35 @@ def _commit_region_to_face(props, build):
         props.gizmo_normal = tuple(rec.normal)
         props.gizmo_tangent = tuple(rec.tangent)
         props.gizmo_mode = 'FACE_RETOPO'
+    return True
+
+
+def clear_region_override(props):
+    """Clears the committed region on its owner face, override and counts.
+
+    A region outlives the modal selection that committed it, so the owner is
+    taken from the live region state, then the selected face, then any face
+    that still carries a non-empty override. Returns False when there is
+    nothing to clear.
+    """
+    owner = int(getattr(props, 'region_owner_patch_id', -1))
+    if owner < 0:
+        owner = int(getattr(props, 'selected_cad_face_id', -1))
+    target = None
+    if owner >= 0:
+        target = next(
+            (p for p in props.patches
+             if p.patch_type != 'CURVE' and int(p.patch_id) == owner), None)
+    if target is None or not target.region_edge_ids or target.region_edge_ids == "[]":
+        target = next(
+            (p for p in props.patches
+             if p.patch_type != 'CURVE'
+             and p.region_edge_ids not in ('', "[]")), None)
+    if target is None:
+        return False
+    target.region_edge_ids = "[]"
+    target.region_edge_segments.clear()
+    _clear_region_state(props)
     return True
 
 
@@ -537,6 +568,27 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
         if event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'N', 'NUMPAD_PERIOD'}:
             return {'PASS_THROUGH'}
         return {'PASS_THROUGH'}
+
+
+class CADORIGAMI_OT_clear_region_override(bpy.types.Operator):
+    """Remove the committed interior region so the face builds its boundary again."""
+    bl_idname = "cad_origami.clear_region_override"
+    bl_label = "Clear Region Override"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return getattr(context.scene, 'cad_origami', None) is not None
+
+    def execute(self, context):
+        props = context.scene.cad_origami
+        if not clear_region_override(props):
+            self.report({'WARNING'}, "No committed region to clear.")
+            return {'CANCELLED'}
+        overlay.invalidate_cache()
+        _tag_redraw()
+        self.report({'INFO'}, "Region cleared; the face builds its imported boundary.")
+        return {'FINISHED'}
 
 
 class CADORIGAMI_OT_apply_face_density(bpy.types.Operator):
@@ -1700,6 +1752,7 @@ class CADORIGAMI_OT_refresh_overlays(bpy.types.Operator):
 classes = (
     CADORIGAMI_OT_import_step,
     CADORIGAMI_OT_select_cad_face,
+    CADORIGAMI_OT_clear_region_override,
     CADORIGAMI_OT_apply_face_density,
     CADORIGAMI_OT_relieve_face_edges,
     CADORIGAMI_OT_relieve_ngons,

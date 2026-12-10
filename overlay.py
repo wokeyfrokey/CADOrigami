@@ -4,8 +4,6 @@ GPU Viewport Overlay for CADOrigami.
 Draws authoritative CAD B-Rep reference (tessellated triangles/edge polylines)
 and live retopo diagnostics. No bgl; uses gpu/gpu_extras only.
 """
-import json
-
 import bpy
 import bmesh
 import gpu
@@ -123,40 +121,15 @@ def set_region_preview(build, props, hover=None):
 
     shown = hover if have_hover else build
     route = str(getattr(shown, 'expected_route', '') or '')
-    head = "CADOrigami Region | %s | %d edge(s) | face %s" % (
-        shown.status, len(shown.edge_ids),
-        shown.owner_patch_id if shown.owner_patch_id >= 0 else '-')
+    # One line, viewport only: state, size, route. The modal header already
+    # prints the key map, and the panel owns the reason/interior/seam text
+    # (committed-only), so the ghost does not turn into a paragraph.
+    parts = [str(shown.status), "%d edges" % len(shown.edge_ids)]
     # Only name a route that exists: NONE means "not closed yet", not "never".
     if route in ('PLANAR', 'COONS'):
-        head += " | route %s" % route
-    hud = [
-        head,
-        shown.reason,
-        "LMB: add chain | Shift+LMB: remove | RMB finish | Esc cancel",
-    ]
-    if have_hover and have_committed:
-        new_ids = [e for e in hover.edge_ids if int(e) not in committed_ids]
-        if new_ids:
-            hud.append("hover: +%d edge(s) -> %s" % (len(new_ids), hover.status))
-    if shown.seam_used:
-        hud.append("Seam-class boundary: resolution will use projected layout")
-    # Interior region: the loop is not the face's imported boundary, so what
-    # gets built is only the enclosed area and the rest of the face stays
-    # unbuilt. Name it before the user builds, not after.
-    if shown.status == 'READY' and int(shown.owner_patch_id) >= 0:
-        owner_item = next(
-            (p for p in props.patches
-             if p.patch_type != 'CURVE'
-             and int(p.patch_id) == int(shown.owner_patch_id)), None)
-        if owner_item is not None:
-            try:
-                boundary = set(int(e) for e in json.loads(owner_item.edge_ids or "[]"))
-            except Exception:
-                boundary = set()
-            loop = set(int(e) for e in shown.edge_ids)
-            if loop and boundary and loop != boundary:
-                hud.append("interior: face boundary retained, not built")
-    set_tool_preview(lines=lines, tris=tris, points=points, hud_lines=hud)
+        parts.append(route)
+    set_tool_preview(lines=lines, tris=tris, points=points,
+                     hud_lines=[" | ".join(parts)])
 
 
 def _patch_color(props, patch_type, is_active=False, is_selected=False):

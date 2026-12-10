@@ -116,6 +116,19 @@ def _on_nurbs_res_update(self, context):
     _tag_view3d_redraw()
 
 
+class CADOrigamiRegionEdgeSegment(bpy.types.PropertyGroup):
+    """Per-edge segment count for a committed interior region loop.
+
+    M3-feature renders these as spinners; M3-UI creates the storage so
+    `Clear Region Override` can drop the override and its counts atomically.
+    The mapping lives on the owner patch item keyed by CAD edge id, which
+    keeps two faces that share an edge from fighting over one count.
+    """
+
+    edge_id: IntProperty(name="Edge ID", default=-1, min=-1)
+    segments: IntProperty(name="Segments", default=4, min=1, max=64)
+
+
 class CADOrigamiPatchItem(bpy.types.PropertyGroup):
     """Metadata and Blender object links for a single classified NURBS patch or curve."""
 
@@ -169,6 +182,10 @@ class CADOrigamiPatchItem(bpy.types.PropertyGroup):
         description="Committed region loop; when set the build uses it instead of the imported face boundary. Defines the enclosed area, not the complement. Valid for the current CAD import only (cleared on re-import).",
         default="[]",
     )
+    # M3: per-edge segment counts for the region loop only. Meaningless unless
+    # `region_edge_ids` is non-empty and contains the edge; a boundary build
+    # ignores the collection entirely, so the two cannot disagree.
+    region_edge_segments: CollectionProperty(type=CADOrigamiRegionEdgeSegment)
 
     center: FloatVectorProperty(name="Center", size=3, subtype='TRANSLATION', default=(0.0, 0.0, 0.0))
     normal: FloatVectorProperty(name="Normal", size=3, subtype='DIRECTION', default=(0.0, 0.0, 1.0))
@@ -488,6 +505,9 @@ class CADOrigamiSettings(bpy.types.PropertyGroup):
     region_owner_patch_id: IntProperty(name="Region Owner Face", default=-1, min=-1)
     region_gap_mm: FloatProperty(name="Region Gap (mm)", default=0.0, min=0.0)
     region_expected_route: StringProperty(name="Region Route", default="")
+    # Mirrors RegionBuild.seam_used for the committed build, so the panel can
+    # name it without rebuilding against the CAD cache on every redraw.
+    region_seam_used: BoolProperty(name="Region Uses Seam Boundary", default=False)
     gizmo_offset: FloatVectorProperty(
         name="Gizmo Origin",
         size=3,
@@ -641,6 +661,7 @@ class CADOrigamiSettings(bpy.types.PropertyGroup):
 
 
 classes = (
+    CADOrigamiRegionEdgeSegment,
     CADOrigamiPatchItem,
     CADOrigamiSettings,
 )
