@@ -98,12 +98,122 @@ def _tag_redraw():
 
 
 def _clear_region_state(props):
-    """Drops the M2a hover candidate (committed selection is left alone)."""
+    """Drops the committed region ghost (the face's `edge_ids` are left alone)."""
     props.region_edge_ids = "[]"
     props.region_status = ""
     props.region_reason = ""
     props.region_owner_patch_id = -1
     props.region_gap_mm = 0.0
+    props.region_expected_route = ""
+
+
+def _region_edges_and_scale(props):
+    """Live CAD edge dicts plus the scene->mm unit scale and weld tolerance."""
+    from . import cad_reference
+    edges = remesher.region_edges_from_cache(cad_reference.get_cache())
+    scale = float(getattr(props, 'scale_factor', 0.001) or 0.001)
+    return edges, scale, remesher.CHAIN_ENDPOINT_TOL_MM * scale
+
+
+def _surface_patch_types(props):
+    """CAD face id -> patch type, for the route gate in `assemble_region`."""
+    return {int(p.patch_id): str(p.patch_type) for p in props.patches
+            if p.patch_type != 'CURVE'}
+
+
+def toggle_region_chain(committed, chain, remove=False):
+    """Adds (or removes) a hovered chain from the committed edge selection.
+
+    Click-across-corners is the general selection model: a hover chain stops at
+    every G1 break, so a region spanning corners is only reachable by clicking
+    each chain in. Committed ids keep their click order and never duplicate.
+    """
+    out = [int(e) for e in committed]
+    for raw in chain or []:
+        try:
+            eid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if remove:
+            if eid in out:
+                out.remove(eid)
+        elif eid not in out:
+            out.append(eid)
+    return out
+
+
+def assemble_committed_region(props, committed):
+    """Builds the RegionBuild for a committed edge set against the live cache."""
+    edges, scale, tol = _region_edges_and_scale(props)
+    return remesher.assemble_region(
+        committed, edges, endpoint_tol=tol, unit_scale=scale,
+        patch_types=_surface_patch_types(props),
+    )
+
+
+def grow_region_hover(props, edge_id, committed=(), remove=False):
+    """Grows the chain under the cursor and previews the *next* commit.
+
+    Preview-only: reads the CAD cache and returns `(chain, build)` for the
+    chain itself plus the union a click would produce. It writes no scene
+    property, so moving the mouse can never change what a click selects.
+    """
+    try:
+        edge_id = int(edge_id)
+    except (TypeError, ValueError):
+        return None, None
+    if edge_id < 0:
+        return None, None
+    edges, scale, tol = _region_edges_and_scale(props)
+    if not edges or edge_id not in edges:
+        return None, None
+    chain = remesher.select_chain_from_edge(edge_id, edges, endpoint_tol=tol)
+    if not chain:
+        return None, None
+    preview = toggle_region_chain(committed, chain, remove=remove)
+    build = remesher.assemble_region(
+        preview, edges, endpoint_tol=tol, unit_scale=scale,
+        patch_types=_surface_patch_types(props),
+    )
+    return chain, build
+
+
+def _write_region_state(props, build):
+    """Mirrors a RegionBuild into the scene so the overlay/panel can read it."""
+    props.region_edge_ids = json.dumps([int(e) for e in build.edge_ids])
+    props.region_status = build.status
+    props.region_reason = build.reason
+    props.region_owner_patch_id = int(build.owner_patch_id)
+    props.region_gap_mm = float(build.gap_mm)
+    props.region_expected_route = str(build.expected_route)
+
+
+def _commit_region_to_face(props, build):
+    """Writes a READY region's loop onto its owner face row.
+
+    The remesh dispatch consumes the *face's* `edge_ids` (the region build is
+    never read by the builder), so a region is only real once it lands there.
+    The owner face is also made active/selected: an edge pick sets
+    `selected_cad_face_id = -1`, and `Remesh Selected` needs the face.
+    """
+    if build is None or build.status != 'READY' or build.owner_patch_id < 0:
+        return False
+    owner = int(build.owner_patch_id)
+    loop = json.dumps([int(e) for e in build.edge_ids])
+    for i, item in enumerate(props.patches):
+        if item.patch_type == 'CURVE':
+            continue
+        if int(item.patch_id) == owner:
+            item.edge_ids = loop
+            item.selected = True
+            props.active_patch_index = i
+        else:
+            item.selected = False
+    props.selected_entity_type = 'FACE'
+    props.selected_cad_face_id = owner
+    props.selected_edge_id = -1
+    return True
+
 
 
 # ---------------------------------------------------------------------------
@@ -190,43 +300,80 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
         direction = view3d_utils.region_2d_to_vector_3d(region, rv3d, coord)
         return cad_reference.get_cache().raycast_edge(origin, direction, radius=0.015)
 
-    def _apply_region_hover(self, context, edge_id):
-        """Grows + validates the region under the cursor and previews it.
+    def _hover_chain(self, context, edge_id, remove=False):
+        """Grows the chain under the cursor and previews the next commit.
 
-        Hover-only by design: this writes `region_*`, not the committed edge
-        selection, so moving the mouse never changes what a click would select.
+        Hover is preview-only: it writes operator-local state and returns the
+        build a click would produce. Nothing here touches `region_*` or the
+        face rows, so moving the mouse can never change what a click selects.
         """
+        chain, build = grow_region_hover(
+            context.scene.cad_origami, edge_id,
+            getattr(self, '_committed_ids', []), remove=remove)
+        if chain:
+            self._hover_ids = list(chain)
+        return chain, build
+
+    def _committed_build(self, context):
+        """RegionBuild for the currently committed selection (None when empty)."""
+        committed = list(getattr(self, '_committed_ids', []))
+        if not committed:
+            return None
+        build = assemble_committed_region(context.scene.cad_origami, committed)
+        return build if build.status not in ('', 'EMPTY') else None
+
+    def _preview_committed(self, context, hover_build=None):
+        overlay.set_region_preview(
+            self._committed_build(context), context.scene.cad_origami, hover_build)
+
+    def _click_at(self, context, event):
+        """One LMB press: an edge toggles its chain into the committed region."""
         props = context.scene.cad_origami
-        try:
-            edge_id = int(edge_id)
-        except (TypeError, ValueError):
-            edge_id = -1
-        if edge_id < 0:
-            _clear_region_state(props)
-            overlay.clear_tool_preview()
-            return
-        from . import cad_reference
-        edges = remesher.region_edges_from_cache(cad_reference.get_cache())
-        if not edges:
-            _clear_region_state(props)
-            overlay.clear_tool_preview()
-            return
-        scale = float(getattr(props, 'scale_factor', 0.001) or 0.001)
-        tol = remesher.CHAIN_ENDPOINT_TOL_MM * scale
-        chain = remesher.select_chain_from_edge(edge_id, edges, endpoint_tol=tol)
+        remove = bool(getattr(event, 'shift', False))
+        edge_hit = self._pick_edge(context, event)
+        eid = int(edge_hit["edge_id"]) if edge_hit else -1
+        if eid < 0:
+            ok, msg = self._apply_hit(context, self._pick(context, event))
+            self.report({'INFO'} if ok else {'WARNING'}, msg)
+            return False
+        self._last_hover_eid = eid
+        chain, _preview = self._hover_chain(context, eid, remove=remove)
         if not chain:
+            ok, msg = self._apply_hit(context, self._pick(context, event))
+            self.report({'INFO'} if ok else {'WARNING'}, msg)
+            return False
+        # Keep today's edge pick (curve panel/gizmo) before the region commit;
+        # a READY region then promotes the owner face to active/selected.
+        self._apply_hit(context, ("EDGE", edge_hit))
+        self._committed_ids = toggle_region_chain(
+            getattr(self, '_committed_ids', []), chain, remove=remove)
+        build = assemble_committed_region(props, self._committed_ids)
+        if build.status in ('', 'EMPTY'):
             _clear_region_state(props)
-            overlay.clear_tool_preview()
+        else:
+            _write_region_state(props, build)
+        committed = _commit_region_to_face(props, build)
+        _, hover_build = self._hover_chain(context, eid, remove=remove)
+        self._preview_committed(context, hover_build)
+        if committed:
+            self.report({'INFO'}, "Region READY on face %d: %d edges committed."
+                        % (int(build.owner_patch_id), len(build.edge_ids)))
+        else:
+            self.report({'INFO'}, "Region %s: %s" % (build.status, build.reason))
+        _tag_redraw()
+        return True
+
+    def _restore_face_edge_ids(self, props):
+        """Esc cancels the session: put every face's pre-modal edge loop back."""
+        saved = getattr(self, '_saved_edge_ids', None)
+        if not saved:
             return
-        build = remesher.assemble_region(
-            chain, edges, endpoint_tol=tol, unit_scale=scale
-        )
-        props.region_edge_ids = json.dumps(chain)
-        props.region_status = build.status
-        props.region_reason = build.reason
-        props.region_owner_patch_id = int(build.owner_patch_id)
-        props.region_gap_mm = float(build.gap_mm)
-        overlay.set_region_preview(build, props)
+        for item in props.patches:
+            if item.patch_type == 'CURVE':
+                continue
+            prev = saved.get(int(item.patch_id))
+            if prev is not None:
+                item.edge_ids = prev
 
     def _apply_hit(self, context, hit):
         props = context.scene.cad_origami
@@ -235,6 +382,7 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
             props.selected_entity_type = 'NONE'
             props.selected_cad_face_id = -1
             props.selected_edge_id = -1
+            self._committed_ids = []
             _clear_region_state(props)
             overlay.clear_tool_preview()
             for item in props.patches:
@@ -245,6 +393,7 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
         kind, data = hit
         if kind == 'FACE':
             fid = int(data["face_id"])
+            self._committed_ids = []
             _clear_region_state(props)
             overlay.clear_tool_preview()
             for i, item in enumerate(props.patches):
@@ -306,11 +455,16 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
         _clear_region_state(props)
         overlay.clear_tool_preview()
         self._last_hover_eid = -1
-        hit = self._pick(context, event)
-        ok, msg = self._apply_hit(context, hit)
-        self.report({'INFO'} if ok else {'WARNING'}, msg)
+        self._hover_ids = []
+        self._committed_ids = []
+        self._saved_edge_ids = {
+            int(p.patch_id): p.edge_ids for p in props.patches
+            if p.patch_type != 'CURVE'
+        }
+        self._click_at(context, event)
         context.window_manager.modal_handler_add(self)
-        context.area.header_text_set("CADOrigami: LMB select CAD face/edge | hover previews region chain | RMB/Esc finish")
+        context.area.header_text_set(
+            "CADOrigami: LMB add edge chain | Shift+LMB remove | RMB finish (keep) | Esc cancel")
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
@@ -318,9 +472,15 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
         return {'CANCELLED'}
 
     def modal(self, context, event):
+        props = context.scene.cad_origami
         if event.type in {'RIGHTMOUSE', 'ESC'}:
-            self._apply_region_hover(context, -1)
+            if event.type == 'ESC':
+                self._restore_face_edge_ids(props)
+                self._committed_ids = []
+                _clear_region_state(props)
             self._last_hover_eid = -1
+            self._hover_ids = []
+            overlay.clear_tool_preview()
             if context.area:
                 context.area.header_text_set(None)
             _tag_redraw()
@@ -330,20 +490,14 @@ class CADORIGAMI_OT_select_cad_face(bpy.types.Operator):
             eid = int(edge_hit["edge_id"]) if edge_hit else -1
             if eid != getattr(self, "_last_hover_eid", -1):
                 self._last_hover_eid = eid
-                self._apply_region_hover(context, eid)
+                _chain, hover_build = self._hover_chain(context, eid)
+                self._preview_committed(context, hover_build)
                 _tag_redraw()
             return {'PASS_THROUGH'}
         if event.type == 'LEFTMOUSE' and event.value == 'PRESS' and context.area and context.area.type == 'VIEW_3D':
-            # Re-run hover for the clicked edge so a click without a preceding
-            # mouse-move still commits with region state present.
-            edge_hit = self._pick_edge(context, event)
-            eid = int(edge_hit["edge_id"]) if edge_hit else -1
-            self._last_hover_eid = eid
-            self._apply_region_hover(context, eid)
-            hit = self._pick(context, event)
-            ok, msg = self._apply_hit(context, hit)
-            self.report({'INFO'} if ok else {'WARNING'}, msg)
-            _tag_redraw()
+            # The click runs the hover growth itself, so a click without a
+            # preceding mouse-move still commits the chain under the cursor.
+            self._click_at(context, event)
             return {'RUNNING_MODAL'}
         if event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'N', 'NUMPAD_PERIOD'}:
             return {'PASS_THROUGH'}

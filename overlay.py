@@ -40,32 +40,32 @@ def clear_tool_preview():
     _TOOL_PREVIEW["lines"].clear(); _TOOL_PREVIEW["tris"].clear(); _TOOL_PREVIEW["points"].clear(); _TOOL_PREVIEW["hud_lines"].clear()
 
 
-def set_region_preview(build, props):
-    """Renders an M2a `RegionBuild`: chain, gap, markers, fill, and HUD.
-
-    Reuses the existing tool-preview buffers (lines/tris/points/hud) so the
-    region layer needs no new GPU state. READY fills the region and greens the
-    chain; every blocked state draws the chain red, the failure marker(s), and
-    the reason in the HUD.
-    """
-    if build is None or build.status in ('', 'EMPTY'):
-        clear_tool_preview()
-        return
+def _region_preview_parts(build, props, alpha=0.95, width=1.0, skip_ids=None):
+    """(lines, tris, points) for one RegionBuild at the given styling."""
     ready = build.status == 'READY'
     base = tuple(props.color_region_ready if ready else props.color_region_blocked)
-    line_col = (base[0], base[1], base[2], 0.95)
+    line_col = (base[0], base[1], base[2], alpha)
+    skip = skip_ids or set()
     lines = []
-    for pl in build.polylines:
+    for idx, pl in enumerate(build.polylines):
+        eid = None
+        if idx < len(build.edge_ids):
+            try:
+                eid = int(build.edge_ids[idx])
+            except (TypeError, ValueError):
+                eid = None
+        if eid is not None and eid in skip:
+            continue
         coords = []
         for a, b in zip(pl, pl[1:]):
             coords.extend([tuple(a), tuple(b)])
         if coords:
-            lines.append((line_col, coords, 3.0 if ready else 2.0))
+            lines.append((line_col, coords, (3.0 if ready else 2.0) * width))
 
     # Open selection: connect the two open ends so the gap is legible.
     ends = list(getattr(build, 'open_ends', []) or [])
     if build.status == 'OPEN' and len(ends) == 2:
-        lines.append((line_col, [tuple(ends[0]), tuple(ends[1])], 1.5))
+        lines.append((line_col, [tuple(ends[0]), tuple(ends[1])], 1.5 * width))
 
     tris = []
     if ready and len(build.points_2d) >= 4 and \
@@ -86,15 +86,56 @@ def set_region_preview(build, props):
     if build.markers:
         points.append(((base[0], base[1], base[2], 1.0),
                        [tuple(p) for p in build.markers], 7.0))
+    return lines, tris, points
 
+
+def set_region_preview(build, props, hover=None):
+    """Renders a committed `RegionBuild` plus an optional hover candidate.
+
+    `build` is the committed union (thick); `hover` is the build a click would
+    produce. Only hover edges that are not already committed are drawn, thin
+    (1.2), so the ghost separates "already clicked" from "would add". The HUD
+    reports the hover result when there is one: it is the next commit.
+    """
+    committed_ids = set()
+    if build is not None:
+        for e in (build.edge_ids or []):
+            try:
+                committed_ids.add(int(e))
+            except (TypeError, ValueError):
+                pass
+    have_committed = build is not None and build.status not in ('', 'EMPTY')
+    have_hover = hover is not None and hover.status not in ('', 'EMPTY')
+    if not have_committed and not have_hover:
+        clear_tool_preview()
+        return
+
+    lines, tris, points = [], [], []
+    if have_committed:
+        cl, ct, cp = _region_preview_parts(build, props)
+        lines.extend(cl); tris.extend(ct); points.extend(cp)
+    if have_hover:
+        hl, _ht, _hp = _region_preview_parts(
+            hover, props, alpha=0.45, width=0.4, skip_ids=committed_ids)
+        lines.extend(hl)
+
+    shown = hover if have_hover else build
+    route = str(getattr(shown, 'expected_route', '') or '')
+    head = "CADOrigami Region | %s | %d edge(s) | face %s" % (
+        shown.status, len(shown.edge_ids),
+        shown.owner_patch_id if shown.owner_patch_id >= 0 else '-')
+    if route:
+        head += " | route %s" % route
     hud = [
-        "CADOrigami Region | %s | %d edge(s) | face %s" % (
-            build.status, len(build.edge_ids),
-            build.owner_patch_id if build.owner_patch_id >= 0 else '-'),
-        build.reason,
-        "LMB: commit edge | RMB/Esc: finish | hover to preview the chain",
+        head,
+        shown.reason,
+        "LMB: add chain | Shift+LMB: remove | RMB finish | Esc cancel",
     ]
-    if build.seam_used:
+    if have_hover and have_committed:
+        new_ids = [e for e in hover.edge_ids if int(e) not in committed_ids]
+        if new_ids:
+            hud.append("hover: +%d edge(s) -> %s" % (len(new_ids), hover.status))
+    if shown.seam_used:
         hud.append("Seam-class boundary: resolution will use projected layout")
     set_tool_preview(lines=lines, tris=tris, points=points, hud_lines=hud)
 

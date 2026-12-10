@@ -167,9 +167,13 @@ class CADOrigamiPatchItem(bpy.types.PropertyGroup):
     # Rows outside the last remesh scope keep their previous values, so an
     # untouched row is not implied to have succeeded. A row that was never
     # remeshed shows REJECTED / NONE / score 0.
+    #
+    # Overwrite semantics: every field below is replaced by the next build of
+    # this face (including a region build that rewrote its `edge_ids`). It is
+    # that build's diag, not an aggregate across builds.
     resolve_status: EnumProperty(
         name="Resolve Status",
-        description="Result of the last remesh attempt for this patch",
+        description="Result of the last remesh attempt for this patch (overwritten by the next build, including region builds)",
         items=[
             (s, {'OK': "OK", 'FALLBACK': "Fallback",
                  'REJECTED': "Rejected", 'FAILED': "Failed"}.get(s, s),
@@ -180,7 +184,7 @@ class CADOrigamiPatchItem(bpy.types.PropertyGroup):
     )
     resolve_strategy: EnumProperty(
         name="Resolve Strategy",
-        description="Route that produced this patch's geometry",
+        description="Route that produced this patch's geometry in the last build (overwritten, not merged)",
         items=[
             (s, {'PLANAR': "Planar", 'COONS': "Coons", 'NURBS_UV': "NURBS UV",
                  'NONE': "None"}.get(s, s), "Strategy %s" % s)
@@ -190,17 +194,17 @@ class CADOrigamiPatchItem(bpy.types.PropertyGroup):
     )
     resolve_reason: StringProperty(
         name="Resolve Reason",
-        description="Why the status is what it is (failure text or fallback cause)",
+        description="Why the last build ended this way (failure text or fallback cause)",
         default="",
     )
     resolve_quality: StringProperty(
         name="Resolve Quality (JSON)",
-        description="Per-patch score breakdown: deviation and topology terms",
+        description="Per-patch score breakdown from the last build only: deviation and topology terms, never an aggregate",
         default="",
     )
     resolve_score: FloatProperty(
         name="Resolve Score",
-        description="Per-patch quality 0..1 (0.7 deviation + 0.3 topology)",
+        description="Per-patch quality 0..1 for the last build (0.7 deviation + 0.3 topology)",
         default=0.0,
         min=0.0,
         max=1.0,
@@ -461,14 +465,17 @@ class CADOrigamiSettings(bpy.types.PropertyGroup):
     selected_cad_face_id: IntProperty(name="Selected CAD Face ID", default=-1, min=-1)
     selected_edge_id: IntProperty(name="Selected CAD Edge ID", default=-1, min=-1)
 
-    # M2a region candidate: written on hover by `select_cad_face`, cleared on
-    # finish. `region_edge_ids` is the grown tangent-continuous chain (JSON).
+    # M2b region selection: written only by a click (never by hover), so the
+    # panel/HUD always describe what the user committed. `region_edge_ids` is
+    # the committed edge union (JSON); a READY region also lands on its owner
+    # face's `edge_ids`, which is what the remesh dispatch consumes.
     # Read-only from the UI; the operator owns the values.
     region_edge_ids: StringProperty(name="Region Edges (JSON)", default="[]")
     region_status: StringProperty(name="Region Status", default="")
     region_reason: StringProperty(name="Region Reason", default="")
     region_owner_patch_id: IntProperty(name="Region Owner Face", default=-1, min=-1)
     region_gap_mm: FloatProperty(name="Region Gap (mm)", default=0.0, min=0.0)
+    region_expected_route: StringProperty(name="Region Route", default="")
     gizmo_offset: FloatVectorProperty(
         name="Gizmo Origin",
         size=3,
