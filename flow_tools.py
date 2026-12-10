@@ -16,9 +16,32 @@ Manual Hard-Surface Retopology Algorithms for CADOrigami:
 
 import math
 import bmesh
+import bpy
 from mathutils import Vector
 
 from . import topology
+
+
+# Seam construction tolerance (mm). Seam vertices shared by >=2 CAD patches
+# are alternated and then finished on one anchor patch, but the anchor
+# projection is only accepted when it lands within this distance of the
+# original point; otherwise the alternation estimate is kept. This bounds the
+# seam fix's deviation cost. It is deliberately NOT `auto_merge_threshold`
+# (a weld predicate, structurally larger) and NOT `validation_dev_tol_mm` (the
+# reporting gate -- construction must not change when a user loosens
+# validation). The default ordering `SEAM_SNAP_TOL_MM < validation_dev_tol_mm`
+# keeps resolve_score from reporting the seam fix as a regression; tests
+# assert that ordering against the property defaults.
+SEAM_SNAP_TOL_MM = 0.1
+
+
+def _scene_scale_factor():
+    """STEP-to-Blender unit scale from the active scene (0.001 = mm -> m)."""
+    try:
+        scn = getattr(bpy.context, "scene", None)
+        return float(getattr(getattr(scn, "cad_origami", None), "scale_factor", 0.001))
+    except Exception:
+        return 0.001
 
 
 # ---------------------------------------------------------------------------
@@ -47,7 +70,8 @@ def _vertex_owner_patch_ids(vert, patch_layer):
     return sorted(counts.keys(), key=lambda k: counts[k], reverse=True)
 
 
-def _snap_vertex(vert, obj_matrix, obj_inv, target_cache, patch_layer, strength=1.0):
+def _snap_vertex(vert, obj_matrix, obj_inv, target_cache, patch_layer, strength=1.0,
+                 anchor_pid=None):
     if target_cache is None or strength <= 1e-4:
         return
     pids = _vertex_owner_patch_ids(vert, patch_layer)
@@ -60,8 +84,29 @@ def _snap_vertex(vert, obj_matrix, obj_inv, target_cache, patch_layer, strength=
         snapped_w, _n, _d = target_cache.sample_patch_surface(pids[0], w_co, strength=strength)
         vert.co = obj_inv @ snapped_w
         return
-    # Seam vertex shared by >=2 patches: alternating projection onto incident patches
-    # keeps the vertex on the CAD patch-intersection curve rather than drifting onto one patch's trimmed extension.
+
+    # Seam vertex shared by >=2 patches: alternate to find the seam curve, then
+    # finish on ONE anchor patch. Averaging (`acc / hits`) leaves the vertex
+    # between two trimmed extensions, which is off both surfaces. The anchor
+    # comes from the caller's face under test when it has one; otherwise pick
+    # the closest incident surface so a whole-mesh snap is stable per vertex.
+    anchor = int(anchor_pid) if anchor_pid is not None else None
+    if anchor is None or anchor not in pids:
+        best_pid = None
+        best_dist = None
+        for pid in pids:
+            res = target_cache.project_point(w_co, patch_id=pid)
+            if res is not None:
+                d = float(res[2])
+                if best_dist is None or d < best_dist:
+                    best_dist = d
+                    best_pid = pid
+        anchor = best_pid if best_pid is not None else pids[0]
+
+    # Alternation estimates the seam curve: repeated projection drives a point
+    # toward the intersection of the incident surfaces. On trimmed extensions
+    # it can stall short of the seam, which is why the anchor finish below is
+    # still needed.
     cur = w_co.copy()
     for _ in range(3):
         acc = Vector((0.0, 0.0, 0.0))
@@ -74,6 +119,17 @@ def _snap_vertex(vert, obj_matrix, obj_inv, target_cache, patch_layer, strength=
         if hits == 0:
             break
         cur = acc / hits
+
+    # Tolerance-pinned finish: accept the anchor projection only when it lies
+    # within the seam construction tolerance of the original point. A vertex
+    # already near the seam (where averaging leaves it between the trimmed
+    # extensions) is finished onto the anchor; a vertex farther away keeps the
+    # alternation estimate instead of being yanked across its neighbouring
+    # patch. This bounds the seam fix's deviation cost to SEAM_SNAP_TOL_MM.
+    seam_tol = abs(SEAM_SNAP_TOL_MM) * _scene_scale_factor()
+    res_anchor = target_cache.project_point(cur, patch_id=anchor)
+    if res_anchor is not None and (res_anchor[0] - w_co).length <= seam_tol:
+        cur = res_anchor[0]
     vert.co = obj_inv @ w_co.lerp(cur, strength)
 
 
@@ -322,7 +378,8 @@ def split_ngon_face(
         if created:
             for f in created:
                 for v in f.verts:
-                    _snap_vertex(v, obj_matrix, obj_inv, target_cache, patch_layer, snap_strength)
+                    _snap_vertex(v, obj_matrix, obj_inv, target_cache, patch_layer,
+                                 snap_strength, anchor_pid=patch_id)
             return len(created)
 
     if mode == 'QUAD_GRID':
@@ -373,7 +430,8 @@ def split_ngon_face(
                         nf[ptype_layer] = ptype_id
                         nf.material_index = mat_idx
                         for v in nf.verts:
-                            _snap_vertex(v, obj_matrix, obj_inv, target_cache, patch_layer, snap_strength)
+                            _snap_vertex(v, obj_matrix, obj_inv, target_cache, patch_layer,
+                                         snap_strength, anchor_pid=patch_id)
                         created_count += 1
                     except ValueError:
                         pass
@@ -427,7 +485,8 @@ def split_ngon_face(
 
     for v in all_verts_touched:
         if v.is_valid:
-            _snap_vertex(v, obj_matrix, obj_inv, target_cache, patch_layer, snap_strength)
+            _snap_vertex(v, obj_matrix, obj_inv, target_cache, patch_layer,
+                         snap_strength, anchor_pid=patch_id)
 
     return splits
 
@@ -487,11 +546,15 @@ def redirect_pole_flow(
 
         if best_edge is not None:
             try:
+                # The spin is only allowed within one patch, so both incident
+                # faces carry the same id: a stable anchor for the moved verts.
+                spin_pid = int(best_edge.link_faces[0][patch_layer])
                 res = bmesh.utils.edge_rotate(best_edge, use_ccw=True)
                 if res is not None:
                     redirected += 1
                     for v in res.verts:
-                        _snap_vertex(v, obj_matrix, obj_inv, target_cache, patch_layer, snap_strength)
+                        _snap_vertex(v, obj_matrix, obj_inv, target_cache, patch_layer,
+                                     snap_strength, anchor_pid=spin_pid)
             except Exception:
                 pass
 
@@ -654,8 +717,22 @@ def ease_edge_chains(
     updated_verts = set()
     n_iters = max(1, int(iterations))
 
+    # One anchor per chain: the majority patch among the chain's incident
+    # faces. A per-vertex anchor would let a seam chain alternate sides and
+    # wobble; the chain slides along one CAD patch.
+    chain_anchors = []
+    for verts, _is_closed in chains:
+        pid_counts = {}
+        for v in verts:
+            for f in v.link_faces:
+                pid = f[patch_layer]
+                if pid >= 0:
+                    pid_counts[pid] = pid_counts.get(pid, 0) + 1
+        chain_anchors.append(max(pid_counts, key=pid_counts.get) if pid_counts else None)
+
     for _it in range(n_iters):
-        for verts, is_closed in chains:
+        for ci, (verts, is_closed) in enumerate(chains):
+            anchor = chain_anchors[ci]
             m = len(verts)
             if m < 3:
                 continue
@@ -720,7 +797,8 @@ def ease_edge_chains(
                 if v in pinned:
                     continue
                 v.co = new_positions[i]
-                _snap_vertex(v, obj_matrix, obj_inv, target_cache, patch_layer, snap_strength)
+                _snap_vertex(v, obj_matrix, obj_inv, target_cache, patch_layer,
+                             snap_strength, anchor_pid=anchor)
                 updated_verts.add(v)
 
     bm.normal_update()

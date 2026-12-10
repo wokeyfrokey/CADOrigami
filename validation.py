@@ -26,7 +26,7 @@ from . import rf_core
 
 @dataclass
 class ValidationReport:
-    status: str = "PASS"  # PASS, WARN_TOPOLOGY, WARN_DEVIATION, FAIL_INTEGRITY
+    status: str = "PASS"  # PASS, WARN_TOPOLOGY, WARN_DEVIATION, FAIL_INCOMPLETE, FAIL_INTEGRITY
     verts: int = 0
     edges: int = 0
     faces: int = 0
@@ -38,6 +38,7 @@ class ValidationReport:
     non_manifold_edges: int = 0
     open_edges: int = 0
     loose_edges: int = 0
+    unbuilt_patches: int = 0
     flipped_normals: int = 0
     degenerate_faces: int = 0
     min_angle_deg: float = 90.0
@@ -223,8 +224,24 @@ def validate_retopo_mesh(context, obj, settings, target_cache=None):
             rep.max_dev_mm = round(max(devs_mm), 4)
             rep.avg_dev_mm = round(sum(devs_mm) / len(devs_mm), 4)
 
+        # A patch whose last remesh committed no geometry (FAILED or REJECTED)
+        # is an unresolved hole. Count it here so the status ladder can
+        # reconcile mesh truth (open edges) with remesh truth (per-patch rows).
+        # CURVE rows are edge metadata, not surfaces, and carry a default
+        # REJECTED status.
+        rep.unbuilt_patches = sum(
+            1 for p in settings.patches
+            if p.patch_type != 'CURVE' and p.resolve_status in ('FAILED', 'REJECTED')
+        )
+
         if rep.non_manifold_edges > 0 or rep.degenerate_faces > 0 or rep.flipped_normals > 0:
             rep.status = "FAIL_INTEGRITY"
+        elif rep.unbuilt_patches > 0 and rep.open_edges > 0:
+            # Conjunction: an unbuilt patch alone may be a legitimate surface
+            # workflow (intentional open boundary), and an open edge alone may
+            # be a hole validation did not cause. Together they mean a patch
+            # failed to build and the mesh shows the hole it left.
+            rep.status = "FAIL_INCOMPLETE"
         elif rep.max_dev_mm > dev_tol_mm:
             rep.status = "WARN_DEVIATION"
         elif rep.ngons > 0 or rep.high_valence_poles > 0 or rep.tris > 0:
@@ -245,6 +262,7 @@ def store_report_on_settings(settings, rep):
     settings.stat_high_poles = rep.high_valence_poles
     settings.stat_non_manifold = rep.non_manifold_edges
     settings.stat_open_edges = rep.open_edges
+    settings.stat_resolve_unbuilt = rep.unbuilt_patches
     settings.stat_flipped_normals = rep.flipped_normals
     settings.stat_max_dev_mm = rep.max_dev_mm
     settings.stat_avg_dev_mm = rep.avg_dev_mm
@@ -269,10 +287,7 @@ def write_validation_csv(out_path, settings, rep):
         ):
             w.writerow([k, getattr(rep, k)])
         # Read-only: derived from the last remesh pass, not recomputed here.
-        w.writerow([
-            "resolve_failed_patches",
-            sum(1 for p in settings.patches if p.resolve_status == 'FAILED'),
-        ])
+        w.writerow(["resolve_unbuilt_patches", rep.unbuilt_patches])
         w.writerow([])
         w.writerow(["# Patches"])
         w.writerow([

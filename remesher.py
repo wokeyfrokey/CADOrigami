@@ -36,6 +36,16 @@ PATCH_TYPE_TO_INT = {
 
 INT_TO_PATCH_TYPE = {v: k for k, v in PATCH_TYPE_TO_INT.items()}
 
+# Coordinate contract (M1, load-bearing for M2):
+# Mesh vertices are authored in CAD-world coordinates and written into local
+# `vert.co`; `retopo_obj.matrix_world` is a display offset applied on top.
+# Remesh is therefore placement-stable: it regenerates at CAD coordinates, so a
+# moved object stays moved. Do NOT "bake" the object transform on entry -- the
+# next remesh would regenerate at CAD coordinates with an identity matrix and
+# jump the geometry by -T, and the undo session snapshots the bmesh, not the
+# object matrix. The two sites that measure the mesh against the CAD reference
+# (the normal-fix tail and _recount_patch_diags) convert local -> world instead.
+
 
 def get_or_create_semantic_materials(settings):
     """Returns 4 semantic materials `[Planar, Curved, Fillet, Chamfer]`."""
@@ -292,6 +302,74 @@ def _chain_edge_polylines(edge_polys, tol=1e-4):
     return loops
 
 
+def _chain_is_closed(chain, tol=1e-4):
+    """True when a chained polyline returns to its start within `tol`."""
+    if not chain:
+        return False
+    first = chain[0][0]
+    last = chain[-1][0]
+    if len(first) < 2 or len(last) < 2:
+        return False
+    return (Vector(first[0]) - Vector(last[-1])).length <= tol
+
+
+def _patch_rejects_fallback(loops, patch_type, tol=1e-4):
+    """True when no lower-priority route can fill this patch without a hole.
+
+    Only the planar route understands holes (multiple closed chains). A planar
+    patch with more than one chain, or with an open chain, must be rejected
+    rather than filled by the NURBS UV grid, which would cover the hole.
+    Curved/fillet patches never carry hole information, so their UV grid stays
+    a valid primary route.
+    """
+    if not loops or patch_type != 'PLANAR_FACE':
+        return False
+    if len(loops) != 1:
+        return True
+    return not _chain_is_closed(loops[0], tol)
+
+
+def _planar_topology_rejection(loops, patch_item, tol=1e-4):
+    """Returns a reason string when a planar patch's loops are unusable.
+
+    Checks (a) every chain is closed and (b) every non-outer chain lies inside
+    the outer chain. Returns None when the patch can be built.
+    """
+    if not loops or patch_item.patch_type != 'PLANAR_FACE':
+        return None
+    for chain in loops:
+        if not _chain_is_closed(chain, tol):
+            return "open boundary chain; refusing to build an open patch"
+    if len(loops) == 1:
+        return None
+
+    origin = Vector(patch_item.center)
+    u_axis, v_axis, _n = _make_patch_frame(patch_item.normal, patch_item.tangent)
+
+    def to_2d(p):
+        d = Vector(p) - origin
+        return (d.dot(u_axis), d.dot(v_axis))
+
+    loops_2d = []
+    for chain in loops:
+        pts3 = []
+        for seg_pts, _curved in chain:
+            pts3.extend(seg_pts[:-1])
+        if len(pts3) < 3:
+            return "boundary chain has fewer than three points"
+        loops_2d.append([to_2d(p) for p in pts3])
+
+    areas = [abs(topology.signed_area_2d(p)) for p in loops_2d]
+    outer_i = max(range(len(areas)), key=lambda i: areas[i])
+    outer = loops_2d[outer_i]
+    for i, pts in enumerate(loops_2d):
+        if i == outer_i:
+            continue
+        if not all(topology.point_in_polygon_2d(p, outer) for p in pts):
+            return "inner boundary loop lies outside the outer boundary"
+    return None
+
+
 def _make_patch_frame(normal_vec, tangent_vec):
     n = Vector(normal_vec)
     if n.length < 1e-6:
@@ -389,62 +467,73 @@ def _remesh_planar_patch(bm, patch_item, loops, target_cache, settings, patch_la
     holes_mm = [[(p[0] * inv_scale, p[1] * inv_scale) for p in hl] for hl in inner_loops_2d]
 
     faces_created = 0
-    try:
-        plan = topology.select_and_build_planar_topology(
-            outer_mm,
-            holes_mm,
-            collar_width=2.0 if settings.hole_collar else 0.0,
-            collar_rings=1,
-            enable_stepdown=True,
-            relax_iters=int(settings.relax_iterations),
+    plan = topology.select_and_build_planar_topology(
+        outer_mm,
+        holes_mm,
+        collar_width=2.0 if settings.hole_collar else 0.0,
+        collar_rings=1,
+        enable_stepdown=True,
+        relax_iters=int(settings.relax_iterations),
+    )
+    patch2d = plan.patch if plan is not None else None
+    if patch2d is None or not patch2d.faces:
+        raise RuntimeError(
+            "planar topology planner produced no faces for patch %s"
+            % patch_item.patch_id
         )
-        patch2d = plan.patch if plan is not None else None
-        if patch2d is not None and patch2d.faces:
-            outer_bm = [bm.verts.new(p) for p in outer_pts3]
-            inner_bm = [[bm.verts.new(p) for p in il3] for il3 in inner_loops_3d]
-            all_bm = list(outer_bm)
-            for ilb in inner_bm:
-                all_bm.extend(ilb)
 
-            n_boundary = len(all_bm)
-            for idx in range(n_boundary, len(patch2d.points)):
-                px, py = patch2d.points[idx]
-                p2_m = (px * settings.scale_factor, py * settings.scale_factor)
-                p3 = _project_pt_to_patch(
-                    patch_item.patch_id,
-                    to_3d(p2_m),
-                    target_cache,
-                    settings.surface_snap_strength,
-                    settings.scale_factor,
-                )
-                all_bm.append(bm.verts.new(p3))
+    # Projection-integrity bound: the planner's interior grid points are
+    # projected onto the CAD patch. If a projection moves farther than 5% of
+    # the patch diagonal, the projection is not a local snap and building it
+    # would distort the patch. Raise so _attempt_route rolls back; the dispatch
+    # can still fall back to a UV grid for a hole-free patch, or reject a holed
+    # one (where a UV fill would cover the hole).
+    xs = [p[0] for p in outer_pts2]
+    ys = [p[1] for p in outer_pts2]
+    patch_diag = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+    max_proj_drift = 0.05 * patch_diag
 
-            for poly_indices in patch2d.faces:
-                fverts = [all_bm[vi] for vi in poly_indices if 0 <= vi < len(all_bm)]
-                if len(fverts) < 3 or len(set(fverts)) != len(fverts):
-                    continue
-                try:
-                    f = bm.faces.new(fverts)
-                    f[patch_layer] = patch_item.patch_id
-                    f[ptype_layer] = PATCH_TYPE_TO_INT.get(patch_item.patch_type, 0)
-                    f.material_index = mat_idx
-                    faces_created += 1
-                except ValueError:
-                    pass
-    except Exception:
-        faces_created = 0
+    outer_bm = [bm.verts.new(p) for p in outer_pts3]
+    inner_bm = [[bm.verts.new(p) for p in il3] for il3 in inner_loops_3d]
+    all_bm = list(outer_bm)
+    for ilb in inner_bm:
+        all_bm.extend(ilb)
 
-    if faces_created == 0 and len(outer_pts3) >= 3:
-        # Clean planar fallback: single boundary face (or triangle fan if inner loops exist)
+    n_boundary = len(all_bm)
+    for idx in range(n_boundary, len(patch2d.points)):
+        px, py = patch2d.points[idx]
+        p2_m = (px * settings.scale_factor, py * settings.scale_factor)
+        base3 = to_3d(p2_m)
+        p3 = _project_pt_to_patch(
+            patch_item.patch_id,
+            base3,
+            target_cache,
+            settings.surface_snap_strength,
+            settings.scale_factor,
+        )
+        drift = (p3 - base3).length
+        if max_proj_drift > 0.0 and drift > max_proj_drift:
+            raise RuntimeError(
+                "projection integrity: interior point moved %.5f > %.5f "
+                "(5%% of patch diagonal)" % (drift, max_proj_drift)
+            )
+        all_bm.append(bm.verts.new(p3))
+
+    for poly_indices in patch2d.faces:
+        fverts = [all_bm[vi] for vi in poly_indices if 0 <= vi < len(all_bm)]
+        if len(fverts) < 3 or len(set(fverts)) != len(fverts):
+            continue
         try:
-            fverts = [bm.verts.new(p) for p in outer_pts3]
             f = bm.faces.new(fverts)
             f[patch_layer] = patch_item.patch_id
             f[ptype_layer] = PATCH_TYPE_TO_INT.get(patch_item.patch_type, 0)
             f.material_index = mat_idx
             faces_created += 1
         except ValueError:
-            pass
+            # A duplicate/invalid face is skipped, not silently substituted
+            # with a boundary n-gon. The old single-face fallback discarded
+            # inner loops and could fill a hole; it is gone.
+            continue
 
     return faces_created
 
@@ -841,13 +930,17 @@ def _attempt_route(bm, fn, args):
 
 
 def _recount_patch_diags(bm, patch_layer, target_cache, patch_diags,
-                         scale_mm, tolerance_mm):
+                         scale_mm, tolerance_mm, patch_world_matrix=None):
     """Post-weld recount: per-patch faces/ngons/deviation, then score.
 
     Runs on the welded bmesh before it is written to the mesh, so the counts
     reflect what the user will actually see. A patch that had faces in the
     generation loop but lost all of them to welding is reported FAILED rather
     than silently scored as if it still had geometry.
+
+    `patch_world_matrix` converts face centres (stored in CAD-world coordinates
+    inside local `vert.co`) into world space before projection, matching
+    `validation.py`'s `mw @ f.calc_center_median()`.
     """
     counts = {}
     ngons = {}
@@ -858,7 +951,10 @@ def _recount_patch_diags(bm, patch_layer, target_cache, patch_diags,
         if len(f.verts) > 4:
             ngons[pid] = ngons.get(pid, 0) + 1
         if target_cache is not None:
-            res = target_cache.project_point(f.calc_center_median(), patch_id=pid)
+            center = f.calc_center_median()
+            if patch_world_matrix is not None:
+                center = patch_world_matrix @ center
+            res = target_cache.project_point(center, patch_id=pid)
             if res is not None:
                 devs.setdefault(pid, []).append(float(res[2]) * scale_mm)
 
@@ -968,6 +1064,10 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
         strategy = 'NONE'
         primary_tried = False
         error = None
+        reject_reason = None
+        # A lower-priority UV fill is only safe when it cannot cover a hole.
+        # `_patch_rejects_fallback` is the single source of truth for that.
+        allow_fallback = True
         face_count_patch = len(bm.faces)
         vert_count_patch = len(bm.verts)
 
@@ -1003,36 +1103,43 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
 
             loops = _chain_edge_polylines(edge_polys) if edge_polys else []
 
-            if p_item.patch_type == 'PLANAR_FACE' and loops:
-                primary_tried = True
-                created, error = _attempt_route(
-                    bm, _remesh_planar_patch,
-                    (p_item, loops, target_cache, settings, patch_layer, ptype_layer, mat_idx),
-                )
-                if created:
-                    strategy = 'PLANAR'
-            elif (p_item.patch_type in ('FILLET', 'CHAMFER', 'CURVED_FACE')
-                  and len(loops) == 1 and len(loops[0]) == 4):
-                primary_tried = True
-                created, error = _attempt_route(
-                    bm, _remesh_4edge_coons_patch,
-                    (p_item, loops[0], target_cache, settings, patch_layer, ptype_layer, mat_idx),
-                )
-                if created:
-                    strategy = 'COONS'
+            # Guards run before any route is attempted: an open chain or a
+            # hole outside the outer boundary is a pre-generation rejection,
+            # not a route failure. Strategy stays NONE and no geometry exists.
+            reject_reason = _planar_topology_rejection(loops, p_item)
+            allow_fallback = not _patch_rejects_fallback(loops, p_item.patch_type)
 
-            if created == 0:
-                created, fb_error = _attempt_route(
-                    bm, _remesh_nurbs_uv_grid,
-                    (p_item, target_cache, settings, depsgraph, patch_layer, ptype_layer, mat_idx),
-                )
-                if created:
-                    strategy = 'NURBS_UV'
-                if fb_error:
-                    if error:
-                        error = "primary: %s; fallback: %s" % (error, fb_error)
-                    else:
-                        error = fb_error
+            if reject_reason is None:
+                if p_item.patch_type == 'PLANAR_FACE' and loops:
+                    primary_tried = True
+                    created, error = _attempt_route(
+                        bm, _remesh_planar_patch,
+                        (p_item, loops, target_cache, settings, patch_layer, ptype_layer, mat_idx),
+                    )
+                    if created:
+                        strategy = 'PLANAR'
+                elif (p_item.patch_type in ('FILLET', 'CHAMFER', 'CURVED_FACE')
+                      and len(loops) == 1 and len(loops[0]) == 4):
+                    primary_tried = True
+                    created, error = _attempt_route(
+                        bm, _remesh_4edge_coons_patch,
+                        (p_item, loops[0], target_cache, settings, patch_layer, ptype_layer, mat_idx),
+                    )
+                    if created:
+                        strategy = 'COONS'
+
+                if created == 0 and allow_fallback:
+                    created, fb_error = _attempt_route(
+                        bm, _remesh_nurbs_uv_grid,
+                        (p_item, target_cache, settings, depsgraph, patch_layer, ptype_layer, mat_idx),
+                    )
+                    if created:
+                        strategy = 'NURBS_UV'
+                    if fb_error:
+                        if error:
+                            error = "primary: %s; fallback: %s" % (error, fb_error)
+                        else:
+                            error = fb_error
         except Exception as exc:  # noqa: BLE001 - non-sibling body boundary
             # Non-sibling raisers: edge_ids conversion, the samplers,
             # _chain_edge_polylines. Nothing here appends to bm, but roll back
@@ -1055,7 +1162,21 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
                     diag["reason"] = "primary route produced no faces; NURBS UV grid used"
             else:
                 diag["status"] = 'OK'
+        elif reject_reason is not None:
+            # Guard declined to build: setup/topology problem, no retry value.
+            diag["status"] = 'REJECTED'
+            diag["reason"] = reject_reason
+        elif not allow_fallback:
+            # A holed/open patch where no lower route can fill without covering
+            # the hole. Zero geometry is intentional: the item-1 gate catches
+            # this as FAIL_INCOMPLETE. The cause (if a route raised) is kept.
+            diag["status"] = 'REJECTED'
+            diag["reason"] = error if error else "no topology-safe route produced faces"
         elif error is not None:
+            # A route that was allowed to fall back raised, and the fallback
+            # produced nothing: an unexpected failure, retryable after the
+            # reason is addressed. (If a fallback had produced faces, the
+            # status above would be FALLBACK.)
             diag["status"] = 'FAILED'
             diag["reason"] = error
         else:
@@ -1088,14 +1209,22 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
         if settings.auto_merge_threshold > 0.0 and len(bm.verts) > 0:
             bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=float(settings.auto_merge_threshold))
 
-        # Fix face normals against underlying CAD surfaces
+        # Fix face normals against underlying CAD surfaces. The mesh stores
+        # CAD-world coordinates in local `vert.co`, so the face centre and
+        # normal must be converted to world with `mw`/`nmat` before they are
+        # compared to the world-space CAD BVH (same convention as
+        # validation.py:133-134,193-194).
         bm.normal_update()
+        mw = retopo_obj.matrix_world
+        nmat = mw.inverted_safe().transposed().to_3x3()
         for f in bm.faces:
             pid = f[patch_layer]
-            res = target_cache.project_point(f.calc_center_median(), patch_id=pid)
+            f_cent = mw @ f.calc_center_median()
+            f_norm = (nmat @ f.normal).normalized()
+            res = target_cache.project_point(f_cent, patch_id=pid)
             if res is not None:
                 _loc, surf_n, _d, _mpid = res
-                if f.normal.dot(surf_n) < 0.0:
+                if f_norm.dot(surf_n) < 0.0:
                     f.normal_flip()
 
         # Mark patch boundary edges sharp / seam when requested
@@ -1114,7 +1243,8 @@ def remesh_patches(context, settings, scope='ALL_VISIBLE'):
         scale_mm = 1.0 / max(1e-9, float(settings.scale_factor))
         tolerance_mm = float(getattr(settings, 'validation_dev_tol_mm', 0.5))
         _recount_patch_diags(
-            bm, patch_layer, target_cache, patch_diags, scale_mm, tolerance_mm
+            bm, patch_layer, target_cache, patch_diags, scale_mm, tolerance_mm,
+            patch_world_matrix=retopo_obj.matrix_world,
         )
 
         bm.to_mesh(retopo_obj.data)

@@ -554,6 +554,11 @@ class CADOrigamiSettings(bpy.types.PropertyGroup):
     stat_high_poles: IntProperty(name="High Poles", default=0)
     stat_non_manifold: IntProperty(name="Non-Manifold Edges", default=0)
     stat_open_edges: IntProperty(name="Open Edges", default=0)
+    stat_resolve_unbuilt: IntProperty(
+        name="Unbuilt Patches",
+        description="Patches whose last remesh committed no geometry (FAILED or REJECTED)",
+        default=0,
+    )
     stat_flipped_normals: IntProperty(name="Flipped Normals", default=0)
     stat_max_dev_mm: FloatProperty(name="Max Dev (mm)", default=0.0)
     stat_avg_dev_mm: FloatProperty(name="Avg Dev (mm)", default=0.0)

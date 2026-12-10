@@ -317,11 +317,11 @@ class CADORIGAMI_PT_validation(bpy.types.Panel):
         row.operator("cad_origami.validate_retopo", text="Validate Hard-Surface Mesh", icon='CHECKMARK')
 
         box = layout.box()
-        status_icon = 'CHECKMARK' if props.stat_status == 'PASS' else ('ERROR' if props.stat_status == 'FAIL_INTEGRITY' else 'INFO')
+        status_icon = 'CHECKMARK' if props.stat_status == 'PASS' else ('ERROR' if props.stat_status.startswith('FAIL') else 'INFO')
         box.label(text=f"Status: {props.stat_status}", icon=status_icon)
         box.label(text=f"Quads: {props.stat_quads} | Tris: {props.stat_tris} | N-gons: {props.stat_ngons}")
         box.label(text=f"High Poles: {props.stat_high_poles} | Non-Manifold: {props.stat_non_manifold} | Open: {props.stat_open_edges}")
-        box.label(text=f"Flipped: {props.stat_flipped_normals} | MaxDev: {props.stat_max_dev_mm:.3f}mm (Avg {props.stat_avg_dev_mm:.3f}mm)")
+        box.label(text=f"Unbuilt Patches: {props.stat_resolve_unbuilt} | Flipped: {props.stat_flipped_normals} | MaxDev: {props.stat_max_dev_mm:.3f}mm (Avg {props.stat_avg_dev_mm:.3f}mm)")
 
         col = layout.column(align=True)
         row = col.row(align=True)
