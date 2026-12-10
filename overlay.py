@@ -40,6 +40,65 @@ def clear_tool_preview():
     _TOOL_PREVIEW["lines"].clear(); _TOOL_PREVIEW["tris"].clear(); _TOOL_PREVIEW["points"].clear(); _TOOL_PREVIEW["hud_lines"].clear()
 
 
+def set_region_preview(build, props):
+    """Renders an M2a `RegionBuild`: chain, gap, markers, fill, and HUD.
+
+    Reuses the existing tool-preview buffers (lines/tris/points/hud) so the
+    region layer needs no new GPU state. READY fills the region and greens the
+    chain; every blocked state draws the chain red, the failure marker(s), and
+    the reason in the HUD.
+    """
+    if build is None or build.status in ('', 'EMPTY'):
+        clear_tool_preview()
+        return
+    ready = build.status == 'READY'
+    base = tuple(props.color_region_ready if ready else props.color_region_blocked)
+    line_col = (base[0], base[1], base[2], 0.95)
+    lines = []
+    for pl in build.polylines:
+        coords = []
+        for a, b in zip(pl, pl[1:]):
+            coords.extend([tuple(a), tuple(b)])
+        if coords:
+            lines.append((line_col, coords, 3.0 if ready else 2.0))
+
+    # Open selection: connect the two open ends so the gap is legible.
+    ends = list(getattr(build, 'open_ends', []) or [])
+    if build.status == 'OPEN' and len(ends) == 2:
+        lines.append((line_col, [tuple(ends[0]), tuple(ends[1])], 1.5))
+
+    tris = []
+    if ready and len(build.points_2d) >= 4 and \
+            len(build.points_3d) == len(build.points_2d):
+        try:
+            from mathutils.geometry import tessellate_polygon
+            poly = [Vector((p[0], p[1], 0.0)) for p in build.points_2d[:-1]]
+            coords = []
+            for tri in tessellate_polygon([poly]):
+                for idx in tri:
+                    coords.append(tuple(build.points_3d[idx]))
+            if coords:
+                tris.append((base, coords))
+        except Exception:
+            tris = []
+
+    points = []
+    if build.markers:
+        points.append(((base[0], base[1], base[2], 1.0),
+                       [tuple(p) for p in build.markers], 7.0))
+
+    hud = [
+        "CADOrigami Region | %s | %d edge(s) | face %s" % (
+            build.status, len(build.edge_ids),
+            build.owner_patch_id if build.owner_patch_id >= 0 else '-'),
+        build.reason,
+        "LMB: commit edge | RMB/Esc: finish | hover to preview the chain",
+    ]
+    if build.seam_used:
+        hud.append("Seam-class boundary: resolution will use projected layout")
+    set_tool_preview(lines=lines, tris=tris, points=points, hud_lines=hud)
+
+
 def _patch_color(props, patch_type, is_active=False, is_selected=False):
     if patch_type == 'PLANAR_FACE': col = tuple(props.color_planar)
     elif patch_type == 'CURVED_FACE': col = tuple(props.color_curved)
