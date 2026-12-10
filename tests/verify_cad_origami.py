@@ -5,6 +5,7 @@ Run via:
   blender --background --factory-startup --python tests/verify_cad_origami.py
 """
 
+import math
 import os
 import sys
 import tempfile
@@ -149,6 +150,37 @@ def _build_pocket_step_file(step_path):
     writer.Transfer(cut.Shape(), STEPControl_AsIs)
     status = writer.Write(step_path)
     assert status == IFSelect_RetDone, f"STEPControl_Writer failed: {status}"
+
+
+def _count_faces_on_edge(mesh, edge_points, tol):
+    """Faces with at least two vertices on a CAD edge polyline.
+
+    A boundary strip that a build allocates along one edge has both of its
+    boundary vertices on that edge, so this is the per-edge segment count in
+    the built topology.
+    """
+    pts = [(float(p.x), float(p.y), float(p.z)) for p in edge_points]
+
+    def dist_to_edge(co):
+        best = float("inf")
+        for a, b in zip(pts, pts[1:]):
+            dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+            l2 = dx * dx + dy * dy + dz * dz
+            if l2 <= 1e-18:
+                d = math.dist((co.x, co.y, co.z), a)
+            else:
+                t = ((co.x - a[0]) * dx + (co.y - a[1]) * dy
+                     + (co.z - a[2]) * dz) / l2
+                t = max(0.0, min(1.0, t))
+                q = (a[0] + t * dx, a[1] + t * dy, a[2] + t * dz)
+                d = math.dist((co.x, co.y, co.z), q)
+            best = min(best, d)
+        return best
+
+    on_edge = {i for i, v in enumerate(mesh.vertices)
+               if dist_to_edge(v.co) <= tol}
+    return sum(1 for poly in mesh.polygons
+               if sum(1 for vi in poly.vertices if vi in on_edge) >= 2)
 
 
 def run_all():
@@ -1556,9 +1588,14 @@ def run_all():
     props.region_status = 'READY'
     props.region_reason = 'ready'
     props.selection_edge_ids = json.dumps(rim_eids)
+    has_seam_field = hasattr(top_row, 'region_seam_used')
+    if has_seam_field:
+        top_row.region_seam_used = True
     assert _ops.clear_region_override(props) is True
     assert top_row.region_edge_ids == "[]", top_row.region_edge_ids
     assert len(top_row.region_edge_segments) == 0, len(top_row.region_edge_segments)
+    if has_seam_field:
+        assert top_row.region_seam_used is False, top_row.region_seam_used
     assert props.selection_edge_ids == "[]", props.selection_edge_ids
     assert props.region_status == "", props.region_status
     assert props.region_owner_patch_id == -1, props.region_owner_patch_id
@@ -1608,6 +1645,117 @@ def run_all():
     assert hud[0] == 'READY | 4 edges | PLANAR', hud
     _ov2.clear_tool_preview()
     print("[PASS] 8l. M3-UI HUD: exactly one line 'READY | 4 edges | PLANAR'")
+
+    # 8m. M3-feature: the per-edge count must reach the build. Policy is
+    # pinned at 4, one rim edge asks for 6, and that boundary must grow six
+    # faces. Pre-fix dispatch ignores the collection and builds 4, so this
+    # fails on geometry, not on a missing field.
+    from cad_origami import remesher as rm3
+    props.quad_density = 4
+    props.retopo_object = None
+    _committed, build_m = _ops.apply_region_click(props, rim_eids, [])
+    assert build_m.status == 'READY', build_m.status
+    top_row = next(p for p in props.patches
+                   if p.patch_type != 'CURVE' and int(p.patch_id) == top_pid)
+    probe_eid = int(rim_eids[0])
+    # Populate independently of seeding so this test isolates dispatch.
+    top_row.region_edge_segments.clear()
+    for eid in rim_eids:
+        seg = top_row.region_edge_segments.add()
+        seg.edge_id = int(eid)
+        seg.segments = 4
+    for seg in top_row.region_edge_segments:
+        if int(seg.edge_id) == probe_eid:
+            seg.segments = 6
+    props.retopo_object = None
+    res_m = rm3.remesh_patches(bpy.context, props, scope='SELECTED')
+    assert res_m["patch_diags"][top_pid]["status"] == 'OK', res_m["patch_diags"][top_pid]
+    mesh_m = bpy.data.objects[res_m["object_name"]].data
+    faces_m = _count_faces_on_edge(
+        mesh_m, edges_p[probe_eid]["points"], unit_s * 0.05)
+    assert faces_m == 6, ("edge %d built %d faces, expected 6"
+                          % (probe_eid, faces_m))
+    print(f"[PASS] 8m. M3-feature override: edge {probe_eid} -> {faces_m} "
+          f"faces (policy would be 4)")
+
+    # 8n. The gate: with no committed region the same collection must be
+    # ignored. Boundary edges ask for 9; the build stays at policy 4.
+    top_row.region_edge_ids = "[]"
+    top_row.region_edge_segments.clear()
+    for eid in imported_eids:
+        seg = top_row.region_edge_segments.add()
+        seg.edge_id = int(eid)
+        seg.segments = 9
+    outer_eid = int(outline_eids[0])
+    props.retopo_object = None
+    res_n = rm3.remesh_patches(bpy.context, props, scope='SELECTED')
+    assert res_n["patch_diags"][top_pid]["status"] == 'OK', res_n["patch_diags"][top_pid]
+    mesh_n = bpy.data.objects[res_n["object_name"]].data
+    faces_n = _count_faces_on_edge(
+        mesh_n, edges_p[outer_eid]["points"], unit_s * 0.05)
+    assert faces_n == 4, ("boundary build honored a region count: %d faces"
+                          % faces_n)
+    print(f"[PASS] 8n. M3-feature gate: boundary edge {outer_eid} ignored "
+          f"segments=9 and built {faces_n} faces (policy 4)")
+
+    # 8o. A READY commit seeds every region edge from the current policy, so
+    # the spinners open at the count the build would use.
+    props.retopo_object = None
+    _committed, build_o = _ops.apply_region_click(props, rim_eids, [])
+    assert build_o.status == 'READY', build_o.status
+    seed_map = {int(s.edge_id): int(s.segments)
+                for s in top_row.region_edge_segments}
+    assert set(seed_map) == set(int(e) for e in rim_eids), seed_map
+    assert all(v == 4 for v in seed_map.values()), seed_map
+    print(f"[PASS] 8o. M3-feature seeding: commit seeded {seed_map} from "
+          f"quad_density=4")
+
+    # 8p. Re-commit re-seeds: an edited count does not survive a clear.
+    for seg in top_row.region_edge_segments:
+        if int(seg.edge_id) == probe_eid:
+            seg.segments = 6
+    assert _ops.clear_region_override(props) is True
+    props.retopo_object = None
+    _committed, build_p = _ops.apply_region_click(props, rim_eids, [])
+    assert build_p.status == 'READY', build_p.status
+    remap = {int(s.edge_id): int(s.segments)
+             for s in top_row.region_edge_segments}
+    assert set(remap) == set(int(e) for e in rim_eids), remap
+    assert all(v == 4 for v in remap.values()), remap
+    print(f"[PASS] 8p. M3-feature re-commit: edited 6 replaced by policy "
+          f"{remap}")
+
+    # 8q. The field range is the contract (min=1, max=64), on seed and edit.
+    seg0 = top_row.region_edge_segments[0]
+    seg0.segments = 0
+    assert seg0.segments == 1, seg0.segments
+    seg0.segments = 65
+    assert seg0.segments == 64, seg0.segments
+    seg0.segments = 4
+    print("[PASS] 8q. M3-feature clamp: [0, 65] -> [1, 64]")
+
+    # 8r. Seam flag is per-face, not scene-level: two committed faces can
+    # disagree, and the panel reads the owner's row. Scene-level storage
+    # would report whichever region committed last.
+    assert hasattr(top_row, 'region_seam_used'), \
+        "patch item has no per-face region_seam_used"
+    assert not hasattr(props, 'region_seam_used'), \
+        "region_seam_used is still scene-level"
+    other_row = next(p for p in props.patches
+                     if p.patch_type != 'CURVE'
+                     and int(p.patch_id) != top_pid)
+    top_row.region_seam_used = True
+    other_row.region_seam_used = False
+    assert top_row.region_seam_used is True
+    assert other_row.region_seam_used is False
+    other_row.region_seam_used = True
+    top_row.region_seam_used = False
+    assert top_row.region_seam_used is False
+    assert other_row.region_seam_used is True
+    top_row.region_seam_used = False
+    other_row.region_seam_used = False
+    print("[PASS] 8r. M3-feature seam flag: per-face (scene field removed), "
+          "two faces hold independent values")
 
     # 9. Clean unregister.
     pkg.unregister()
